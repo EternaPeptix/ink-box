@@ -44,12 +44,12 @@ const BxXboxIface* iface_of_object(const void* p) {
     return nullptr;
 }
 
-void log_iid(const char* event, const char* what, REFIID riid) {
+void log_iid(const char* event, const char* what, REFIID riid, bx_log_level_t level = BX_LOG_WARN) {
     char guid[40];
     bx_format_guid(riid, guid, sizeof(guid));
     char detail[160];
     std::snprintf(detail, sizeof(detail), "%s iid=%s", what, guid);
-    bx_log_emit(BX_LOG_WARN, "d3d12_xs", event, detail);
+    bx_log_emit(level, "d3d12_xs", event, detail);
 }
 
 BxXboxObject* find_locked(IUnknown* host, const BxXboxIface* iface) {
@@ -91,7 +91,8 @@ const BxXboxIface* bx_xbox_iface_for(REFIID riid) {
     return nullptr;
 }
 
-void* bx_xbox_wrap(REFIID riid, void* raw) {
+void* bx_xbox_wrap(REFIID riid, void* raw, HRESULT* failure) {
+    if (failure) *failure = E_OUTOFMEMORY;
     if (!raw) return nullptr;
     auto* unknown = static_cast<IUnknown*>(raw);
     const BxXboxIface* iface = bx_xbox_iface_for(riid);
@@ -101,8 +102,12 @@ void* bx_xbox_wrap(REFIID riid, void* raw) {
     }
     void* typed = nullptr;
     if (FAILED(unknown->QueryInterface(*iface->host_iid, &typed)) || !typed) {
-        log_iid("xbox_unwrapped", iface->name, *iface->host_iid);
-        return raw;
+        // The Xbox table forwards to an interface this host object lacks. Handing back the PC
+        // object would let a title call Xbox slot numbers on a PC table, so this fails instead.
+        log_iid("xbox_wrap_refused", iface->name, *iface->host_iid, BX_LOG_ERROR);
+        unknown->Release();
+        if (failure) *failure = E_NOINTERFACE;
+        return nullptr;
     }
     unknown->Release();
     auto* host = static_cast<IUnknown*>(typed);
@@ -141,10 +146,11 @@ void* bx_xbox_wrap(REFIID riid, void* raw) {
 
 HRESULT bx_xbox_wrap_result(HRESULT hr, REFIID riid, void** ppv) {
     if (SUCCEEDED(hr) && ppv && *ppv) {
-        void* wrapped = bx_xbox_wrap(riid, *ppv);
+        HRESULT failure = E_OUTOFMEMORY;
+        void* wrapped = bx_xbox_wrap(riid, *ppv, &failure);
         if (!wrapped) {
             *ppv = nullptr;
-            return E_OUTOFMEMORY;
+            return failure;
         }
         *ppv = wrapped;
     }
@@ -175,8 +181,9 @@ HRESULT STDMETHODCALLTYPE bx_xbox_query_interface(void* self, REFIID riid, void*
     HRESULT hr = object->host->QueryInterface(riid, &raw);
     if (FAILED(hr) || !raw) return hr;
     if (bx_xbox_iface_for(riid)) {
-        *ppv = bx_xbox_wrap(riid, raw);
-        return *ppv ? S_OK : E_OUTOFMEMORY;
+        HRESULT failure = E_OUTOFMEMORY;
+        *ppv = bx_xbox_wrap(riid, raw, &failure);
+        return *ppv ? S_OK : failure;
     }
     log_iid("xbox_qi_unwrapped", object->iface->name, riid);
     *ppv = raw;

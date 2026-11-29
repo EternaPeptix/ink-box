@@ -107,8 +107,18 @@ int main() {
     HRESULT hr = D3D12XboxCreateDevice(nullptr, pc_params, __uuidof(ID3D12Device), reinterpret_cast<void**>(&pc));
     CHECK(hr == S_OK && pc, "PC-layout device hr=0x%08lx", static_cast<unsigned long>(hr));
 
-    void* dev = nullptr;
+    void* dev = reinterpret_cast<void*>(static_cast<uintptr_t>(0xDEAD));
     hr = D3D12XboxCreateDevice(nullptr, title_params, __uuidof(ID3D12Device), &dev);
+    if (hr == E_NOINTERFACE) {
+        // A host device without the interface the Xbox table forwards to (vkd3d stops at
+        // ID3D12Device9) must refuse the Xbox-layout device rather than return the PC one.
+        CHECK(dev == nullptr, "a refused Xbox-layout device clears the out pointer");
+        if (pc) pc->Release();
+        if (g_failed) return 1;
+        std::printf("SKIP: test_d3d12_xbox_layout: this host cannot back an Xbox-layout device; the refusal "
+                    "(E_NOINTERFACE, null device) was verified, the layout checks need the D3DMetal backend\n");
+        return 77;
+    }
     CHECK(hr == S_OK && dev, "Xbox-layout device hr=0x%08lx", static_cast<unsigned long>(hr));
     if (!dev || !pc) return 1;
     CHECK(*reinterpret_cast<void**>(dev) != *reinterpret_cast<void**>(pc), "Xbox device must not use the PC table");

@@ -129,9 +129,15 @@ HRESULT WINAPI D3D12XboxCreateDevice(PVOID adapter, const void* params, REFIID r
         hr = proxy->QueryInterface(riid, &pc);
         proxy->Release();
         if (FAILED(hr) || !pc) return FAILED(hr) ? hr : E_NOINTERFACE;
-        *ppv = bx_xbox_wrap(riid, pc);
-        bx_log_emit(BX_LOG_INFO, "d3d12_xs", "xbox_layout", *ppv ? "device=xbox_function_tables" : "device=wrap_failed");
-        return *ppv ? S_OK : E_OUTOFMEMORY;
+        // The wrap fails (E_NOINTERFACE, logged) when the host device lacks the interface the Xbox
+        // table forwards to: a title must not get a PC-layout device reported as an Xbox one.
+        HRESULT failure = E_OUTOFMEMORY;
+        *ppv = bx_xbox_wrap(riid, pc, &failure);
+        bx_log_emit(*ppv ? BX_LOG_INFO : BX_LOG_ERROR, "d3d12_xs", "xbox_layout",
+                    *ppv ? "device=xbox_function_tables"
+                         : "device=refused: the host device lacks the interface the Xbox device table forwards to "
+                           "(the D3DMetal backend provides it)");
+        return *ppv ? S_OK : failure;
     }
     hr = proxy->QueryInterface(riid, ppv);
     proxy->Release();

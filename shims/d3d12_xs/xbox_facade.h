@@ -63,7 +63,7 @@ const BxXboxIface* bx_xbox_iface_for(REFIID riid);
 /* Wraps `host` (consumes the caller's reference) in the Xbox object for `riid`. One Xbox object
    exists per host object and family. When no family answers `riid`, `host` is returned as is
    and that is logged. */
-void* bx_xbox_wrap(REFIID riid, void* host);
+void* bx_xbox_wrap(REFIID riid, void* host, HRESULT* failure = nullptr);
 
 /* After a (REFIID, void**) creation call: wraps a successful result. */
 HRESULT bx_xbox_wrap_result(HRESULT hr, REFIID riid, void** ppv);
