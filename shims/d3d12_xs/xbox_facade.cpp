@@ -162,6 +162,12 @@ IUnknown* bx_xbox_unwrap(const void* p) {
     return static_cast<IUnknown*>(const_cast<void*>(p));
 }
 
+void bx_xbox_log_host_failure(const char* iface, const char* method, HRESULT hr) {
+    char detail[160];
+    std::snprintf(detail, sizeof(detail), "%s::%s hr=0x%08lx", iface, method, static_cast<unsigned long>(hr));
+    bx_log_emit(BX_LOG_WARN, "d3d12_xs", "host_call_failed", detail);
+}
+
 extern "C" {
 
 HRESULT STDMETHODCALLTYPE bx_xbox_query_interface(void* self, REFIID riid, void** ppv) {
@@ -206,6 +212,13 @@ ULONG STDMETHODCALLTYPE bx_xbox_release(void* self) {
     erase_locked(object);
     guard.unlock();
     if (object->iface == &bx_xbox_Resource) bx_xbox_placed_forget(object->host);
+    if (object->iface == &bx_xbox_DescriptorHeap) bx_xbox_descriptor_heap_forget(object->host);
+    if (object->iface == &bx_xbox_Fence) bx_xbox_fence_forget(object->host);
+    if (object->iface == &bx_xbox_PipelineState) bx_xbox_pipeline_forget(object->host);
+    if (object->iface == &bx_xbox_GraphicsCommandList) {
+        bx_xbox_list_forget(object->host);
+        bx_xbox_gpu_writes_reset(object->host);
+    }
     object->host->Release();
     delete object;
     return 0;
@@ -249,7 +262,9 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_create_command_list_x(void* self, const
                   static_cast<int>(desc->Type), desc->Flags, desc->NodeMask, desc->ResourceBarrierBatchSize);
     bx_log_emit(BX_LOG_INFO, "d3d12_xs", "CreateCommandListX", detail);
     const HRESULT hr = bx_xbox_host<ID3D12Device>(self)->CreateCommandList(
-        desc->NodeMask, desc->Type, bx_xbox_unwrap_as(allocator), bx_xbox_unwrap_as(initial_state), riid, ppv);
+        desc->NodeMask, desc->Type, bx_xbox_unwrap_as(allocator),
+        bx_xbox_pipeline_is_null(initial_state) ? nullptr : bx_xbox_unwrap_as(initial_state), riid, ppv);
+    if (FAILED(hr)) bx_xbox_log_host_failure("XboxDevice", "CreateCommandListX", hr);
     return bx_xbox_wrap_result(hr, riid, ppv);
 }
 

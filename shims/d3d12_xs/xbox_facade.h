@@ -36,11 +36,15 @@ struct BxXboxIface {
  * Interface-specific Xbox fields follow the 16-byte base. ID3D12Device: null constant-buffer
  * address at +16, m_OutOfLineFlags at +24. ID3D12GraphicsCommandList: m_Putter at +16 (five
  * put-buffer pointers and 256 reserved bytes), CPU state at +312, the graphics and compute root
- * packet-header tables at +316 and +828 and the PSO shadow at +1340, ending at +1372. Zero put
+ * packet-header tables at +316 and +828 and the PSO shadow at +1340; the whole object is 1384
+ * bytes (an 8-byte field at +1376 follows), which the title's inline code writes. Zero put
  * pointers make every inline fast path fail its room check and call through the table. The other
- * interfaces define no fields here.
+ * interfaces define no fields here. The area below is the largest Xbox object (the command list)
+ * plus a margin, so title writes never reach BetterXen's state after it: with 1360 bytes the
+ * list's last field was BetterXen's host pointer, and the title overwrote it.
  */
-constexpr size_t kBxXboxFieldBytes = 1360;
+constexpr size_t kBxXboxCommandListBytes = 1384;
+constexpr size_t kBxXboxFieldBytes = kBxXboxCommandListBytes - 16 + 64;
 
 struct BxXboxObject {
     const void* const* function_table;
@@ -54,6 +58,7 @@ struct BxXboxObject {
 };
 static_assert(offsetof(BxXboxObject, xbox_ref_count) == 12, "Xbox m_RefCount offset");
 static_assert(offsetof(BxXboxObject, xbox_fields) == 16, "Xbox interface fields start after the base");
+static_assert(offsetof(BxXboxObject, host) >= kBxXboxCommandListBytes, "BetterXen state lies past every Xbox field");
 static_assert(offsetof(BxXboxObject, host) >= 1372, "BetterXen state follows the Xbox command-list fields");
 constexpr size_t kBxXboxDeviceOutOfLineOffset = 24;
 
@@ -162,6 +167,149 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_wait_frame_event_x(void* self, UINT typ
                                                             const BxXboxFrameWaitList* waits, UINT flags,
                                                             UINT64* token);
 
+/*
+ * Title memory and host objects (ADR 0009). Everything that maps title-visible GPU memory to
+ * host objects goes through these functions, so the backend behind them (D3DMetal today) can be
+ * replaced on its own: title descriptor handles to host handles (descriptor_heaps.cpp) and title
+ * GPU addresses to host addresses (placed_x.cpp). Unknown values pass through unchanged.
+ */
+D3D12_CPU_DESCRIPTOR_HANDLE bx_xbox_host_cpu_handle(D3D12_CPU_DESCRIPTOR_HANDLE title);
+D3D12_GPU_DESCRIPTOR_HANDLE bx_xbox_host_gpu_handle(D3D12_GPU_DESCRIPTOR_HANDLE title);
+D3D12_GPU_VIRTUAL_ADDRESS bx_xbox_host_gpu_va(D3D12_GPU_VIRTUAL_ADDRESS title);
+UINT bx_xbox_descriptor_size(D3D12_DESCRIPTOR_HEAP_TYPE type);
+void bx_xbox_descriptor_heap_forget(IUnknown* host);
+/* Records title-visible memory (from XMemAlloc) for a host resource; freed when it is released. */
+bool bx_xbox_title_memory_attach(ID3D12Resource* host, uint64_t title_va, uint64_t size, ULONGLONG attributes);
+
+/* Logs a host call that failed (`host_call_failed`), so a refusal is never silent. */
+void bx_xbox_log_host_failure(const char* iface, const char* method, HRESULT hr);
+
+/* Fences with a title-visible value (fences.cpp). */
+bool bx_xbox_fence_slot(uint64_t address, ID3D12Fence** host);
+void bx_xbox_fence_forget(IUnknown* host);
+D3D12_GPU_VIRTUAL_ADDRESS STDMETHODCALLTYPE bx_xbox_fence_get_gpu_address_x(void* self);
+HRESULT STDMETHODCALLTYPE bx_xbox_fence_signal(void* self, UINT64 value);
+HRESULT STDMETHODCALLTYPE bx_xbox_queue_signal(void* self, ID3D12Fence* fence, UINT64 value);
+HRESULT STDMETHODCALLTYPE bx_xbox_queue_wait(void* self, ID3D12Fence* fence, UINT64 value);
+void STDMETHODCALLTYPE bx_xbox_list_wait64_x(void* self, D3D12_GPU_VIRTUAL_ADDRESS address, D3D12_COMPARISON_FUNC compare,
+                                              UINT64 reference, UINT flags);
+void STDMETHODCALLTYPE bx_xbox_list_wait32_x(void* self, D3D12_GPU_VIRTUAL_ADDRESS address, D3D12_COMPARISON_FUNC compare,
+                                              UINT reference, UINT mask, UINT flags);
+
+/* GPU value writes into title memory (gpu_writes.cpp). */
+void bx_xbox_gpu_writes_reset(IUnknown* host_list);
+void STDMETHODCALLTYPE bx_xbox_list_write32_bop_x(void* self, D3D12_GPU_VIRTUAL_ADDRESS address, UINT value, UINT flush, UINT flags);
+void STDMETHODCALLTYPE bx_xbox_list_write64_bop_x(void* self, D3D12_GPU_VIRTUAL_ADDRESS address, UINT64 value, UINT flush, UINT flags);
+void STDMETHODCALLTYPE bx_xbox_list_write32_top_x(void* self, D3D12_GPU_VIRTUAL_ADDRESS address, UINT value, UINT flags);
+void STDMETHODCALLTYPE bx_xbox_list_write64_top_x(void* self, D3D12_GPU_VIRTUAL_ADDRESS address, UINT64 value, UINT flags);
+void STDMETHODCALLTYPE bx_xbox_queue_execute_command_lists(void* self, UINT count, ID3D12CommandList* const* lists);
+void STDMETHODCALLTYPE bx_xbox_queue_execute_command_lists2_x(void* self, UINT count, ID3D12CommandList* const* lists,
+                                                              UINT64 token, UINT flags);
+
+/* Pipelines and the opt-in null-render mode (pipelines.cpp). */
+bool bx_xbox_pipeline_is_null(ID3D12PipelineState* title);
+void bx_xbox_pipeline_forget(IUnknown* host);
+void bx_xbox_list_forget(IUnknown* host);
+HRESULT STDMETHODCALLTYPE bx_xbox_device_create_compute_pipeline_state(void* self, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc,
+                                                                       REFIID riid, void** ppv);
+HRESULT STDMETHODCALLTYPE bx_xbox_device_create_graphics_pipeline_state(void* self, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc,
+                                                                        REFIID riid, void** ppv);
+HRESULT STDMETHODCALLTYPE bx_xbox_device_create_compute_pipeline_state_x(void* self, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc,
+                                                                         UINT extended_count, const void* extended,
+                                                                         REFIID riid, void** ppv);
+HRESULT STDMETHODCALLTYPE bx_xbox_device_create_graphics_pipeline_state_x(void* self, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc,
+                                                                          UINT extended_count, const void* extended,
+                                                                          REFIID riid, void** ppv);
+HRESULT STDMETHODCALLTYPE bx_xbox_device_create_pipeline_state(void* self, const D3D12_PIPELINE_STATE_STREAM_DESC* desc,
+                                                               REFIID riid, void** ppv);
+HRESULT STDMETHODCALLTYPE bx_xbox_device_create_command_signature(void* self, const D3D12_COMMAND_SIGNATURE_DESC* desc,
+                                                                  ID3D12RootSignature* root, REFIID riid, void** ppv);
+HRESULT STDMETHODCALLTYPE bx_xbox_device_deserialize_graphics_pipeline_state_x(void* self, const void* state, REFIID riid,
+                                                                                void** ppv);
+HRESULT STDMETHODCALLTYPE bx_xbox_device_deserialize_compute_pipeline_state_x(void* self, const void* state, REFIID riid,
+                                                                               void** ppv);
+HRESULT STDMETHODCALLTYPE bx_xbox_device_create_derived_graphics_pipeline_state_x(void* self, ID3D12PipelineState* source,
+                                                                                   UINT count, const void* descs, REFIID riid,
+                                                                                   void** ppv);
+HRESULT STDMETHODCALLTYPE bx_xbox_device_create_derived_compute_pipeline_state_x(void* self, ID3D12PipelineState* source,
+                                                                                  UINT count, const void* descs, REFIID riid,
+                                                                                  void** ppv);
+void STDMETHODCALLTYPE bx_xbox_list_set_pipeline_state(void* self, ID3D12PipelineState* pso);
+HRESULT STDMETHODCALLTYPE bx_xbox_list_reset(void* self, ID3D12CommandAllocator* allocator, ID3D12PipelineState* pso);
+HRESULT STDMETHODCALLTYPE bx_xbox_list_reset_x(void* self, ID3D12CommandAllocator* allocator, ID3D12PipelineState* pso,
+                                                UINT flags);
+void STDMETHODCALLTYPE bx_xbox_list_sync_x(void* self, UINT sync_flags, UINT control_flags, D3D12_GPU_VIRTUAL_ADDRESS base,
+                                           SIZE_T size);
+void STDMETHODCALLTYPE bx_xbox_allocator_set_callback_x(void* self, void* callback, UINT64 context);
+void STDMETHODCALLTYPE bx_xbox_list_draw_instanced(void* self, UINT vertices, UINT instances, UINT first_vertex,
+                                                   UINT first_instance);
+void STDMETHODCALLTYPE bx_xbox_list_draw_indexed_instanced(void* self, UINT indices, UINT instances, UINT first_index,
+                                                           INT base_vertex, UINT first_instance);
+void STDMETHODCALLTYPE bx_xbox_list_dispatch(void* self, UINT x, UINT y, UINT z);
+void STDMETHODCALLTYPE bx_xbox_list_execute_indirect(void* self, ID3D12CommandSignature* signature, UINT max_commands,
+                                                     ID3D12Resource* arguments, UINT64 arguments_offset,
+                                                     ID3D12Resource* count, UINT64 count_offset);
+
+/* Map / Unmap: title memory for resources that have it (placed_x.cpp). */
+HRESULT STDMETHODCALLTYPE bx_xbox_resource_map(void* self, UINT subresource, const D3D12_RANGE* read, void** data);
+void STDMETHODCALLTYPE bx_xbox_resource_unmap(void* self, UINT subresource, const D3D12_RANGE* written);
+void bx_xbox_sync_mapped_buffers();
+HRESULT STDMETHODCALLTYPE bx_xbox_queue_present_x(void* self, UINT plane_count, const void* planes, const void* parameters);
+HRESULT STDMETHODCALLTYPE bx_xbox_queue_copy_page_mappings_batch_x(void* self, UINT batch_count, const void* batches,
+                                                                  D3D12_GPU_VIRTUAL_ADDRESS pool, UINT pool_pages,
+                                                                  UINT flags);
+HRESULT STDMETHODCALLTYPE bx_xbox_queue_copy_page_mappings_x(void* self, D3D12_GPU_VIRTUAL_ADDRESS destination,
+                                                            UINT range_count, const void* ranges,
+                                                            D3D12_GPU_VIRTUAL_ADDRESS pool, UINT pool_pages, UINT flags);
+HRESULT STDMETHODCALLTYPE bx_xbox_queue_clear_page_mappings_x(void* self, D3D12_GPU_VIRTUAL_ADDRESS destination,
+                                                             UINT page_count, UINT flags);
+
+/* Page pools (placed_x.cpp). */
+HRESULT STDMETHODCALLTYPE bx_xbox_device_register_page_pool_x(void* self, D3D12_GPU_VIRTUAL_ADDRESS address, UINT pages,
+                                                              HANDLE* handle);
+HRESULT STDMETHODCALLTYPE bx_xbox_device_unregister_page_pool_x(void* self, HANDLE handle);
+
+/* Committed resources with title-visible memory (committed.cpp). */
+HRESULT STDMETHODCALLTYPE bx_xbox_device_create_committed_resource(void* self, const D3D12_HEAP_PROPERTIES* heap,
+                                                                   D3D12_HEAP_FLAGS flags, const D3D12_RESOURCE_DESC* desc,
+                                                                   D3D12_RESOURCE_STATES state, const D3D12_CLEAR_VALUE* clear,
+                                                                   REFIID riid, void** ppv);
+HRESULT STDMETHODCALLTYPE bx_xbox_device_create_committed_resource1(void* self, const D3D12_HEAP_PROPERTIES* heap,
+                                                                    D3D12_HEAP_FLAGS flags, const D3D12_RESOURCE_DESC* desc,
+                                                                    D3D12_RESOURCE_STATES state, const D3D12_CLEAR_VALUE* clear,
+                                                                    ID3D12ProtectedResourceSession* session, REFIID riid,
+                                                                    void** ppv);
+HRESULT STDMETHODCALLTYPE bx_xbox_device_create_committed_resource2(void* self, const D3D12_HEAP_PROPERTIES* heap,
+                                                                    D3D12_HEAP_FLAGS flags, const D3D12_RESOURCE_DESC1* desc,
+                                                                    D3D12_RESOURCE_STATES state, const D3D12_CLEAR_VALUE* clear,
+                                                                    ID3D12ProtectedResourceSession* session, REFIID riid,
+                                                                    void** ppv);
+HRESULT STDMETHODCALLTYPE bx_xbox_device_create_committed_resource3(void* self, const D3D12_HEAP_PROPERTIES* heap,
+                                                                    D3D12_HEAP_FLAGS flags, const D3D12_RESOURCE_DESC1* desc,
+                                                                    D3D12_BARRIER_LAYOUT layout, const D3D12_CLEAR_VALUE* clear,
+                                                                    ID3D12ProtectedResourceSession* session, UINT32 formats,
+                                                                    DXGI_FORMAT* castable, REFIID riid, void** ppv);
+
+/* Descriptor heaps with title-visible storage (descriptor_heaps.cpp). */
+HRESULT STDMETHODCALLTYPE bx_xbox_device_create_descriptor_heap(void* self, const D3D12_DESCRIPTOR_HEAP_DESC* desc,
+                                                                REFIID riid, void** ppv);
+UINT STDMETHODCALLTYPE bx_xbox_device_get_descriptor_handle_increment_size(void* self, D3D12_DESCRIPTOR_HEAP_TYPE type);
+D3D12_CPU_DESCRIPTOR_HANDLE STDMETHODCALLTYPE bx_xbox_heap_cpu_start(void* self);
+D3D12_GPU_DESCRIPTOR_HANDLE STDMETHODCALLTYPE bx_xbox_heap_gpu_start(void* self);
+void STDMETHODCALLTYPE bx_xbox_device_create_constant_buffer_view(void* self, const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc,
+                                                                  D3D12_CPU_DESCRIPTOR_HANDLE dest);
+/* `xbox_desc` is a D3D12XBOX_SAMPLER_DESC. */
+void STDMETHODCALLTYPE bx_xbox_device_create_sampler_x(void* self, const void* xbox_desc, D3D12_CPU_DESCRIPTOR_HANDLE dest);
+void STDMETHODCALLTYPE bx_xbox_device_copy_descriptors(void* self, UINT dest_ranges, const D3D12_CPU_DESCRIPTOR_HANDLE* dest_starts,
+                                                       const UINT* dest_sizes, UINT src_ranges,
+                                                       const D3D12_CPU_DESCRIPTOR_HANDLE* src_starts, const UINT* src_sizes,
+                                                       D3D12_DESCRIPTOR_HEAP_TYPE type);
+void STDMETHODCALLTYPE bx_xbox_list_om_set_render_targets(void* self, UINT count, const D3D12_CPU_DESCRIPTOR_HANDLE* rtvs,
+                                                          BOOL single_range, const D3D12_CPU_DESCRIPTOR_HANDLE* dsv);
+void STDMETHODCALLTYPE bx_xbox_list_ia_set_vertex_buffers(void* self, UINT start, UINT count,
+                                                          const D3D12_VERTEX_BUFFER_VIEW* views);
+void STDMETHODCALLTYPE bx_xbox_list_ia_set_index_buffer(void* self, const D3D12_INDEX_BUFFER_VIEW* view);
+
 /* Resources at a title-chosen GPU address (placed_x.cpp): host shadow resources. */
 HRESULT STDMETHODCALLTYPE bx_xbox_device_create_placed_resource_x(void* self, D3D12_GPU_VIRTUAL_ADDRESS location,
                                                                   const D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_STATES state,
@@ -170,6 +318,15 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_create_placed_resource_x1(void* self, D
                                                                    const D3D12_RESOURCE_DESC1* desc, UINT initial_layout,
                                                                    const D3D12_CLEAR_VALUE* clear, REFIID riid, void** ppv);
 D3D12_GPU_VIRTUAL_ADDRESS STDMETHODCALLTYPE bx_xbox_resource_get_gpu_virtual_address(void* self);
+/* Xbox views of placed memory; `xbox_desc` is a D3D12XBOX_SHADER/UNORDERED_ACCESS_VIEW_DESC. */
+void STDMETHODCALLTYPE bx_xbox_device_create_placed_raw_srv_x(void* self, const D3D12_RESOURCE_DESC* resource_desc,
+                                                               const void* xbox_desc, D3D12_CPU_DESCRIPTOR_HANDLE dest);
+void STDMETHODCALLTYPE bx_xbox_device_create_placed_raw_uav_x(void* self, const D3D12_RESOURCE_DESC* resource_desc,
+                                                               const void* xbox_desc, D3D12_CPU_DESCRIPTOR_HANDLE dest);
+void STDMETHODCALLTYPE bx_xbox_device_create_placed_srv_x(void* self, ID3D12Resource* resource, const void* xbox_desc,
+                                                           D3D12_CPU_DESCRIPTOR_HANDLE dest);
+void STDMETHODCALLTYPE bx_xbox_device_create_placed_uav_x(void* self, ID3D12Resource* resource, const void* xbox_desc,
+                                                           D3D12_CPU_DESCRIPTOR_HANDLE dest);
 /* Drops the shadow record of a destroyed resource. */
 void bx_xbox_placed_forget(IUnknown* host);
 

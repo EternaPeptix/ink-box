@@ -53,10 +53,65 @@ CUSTOM = {
                "ScheduleFrameEventX": "bx_xbox_device_schedule_frame_event_x",
                "WaitFrameEventX": "bx_xbox_device_wait_frame_event_x",
                "CreatePlacedResourceX": "bx_xbox_device_create_placed_resource_x",
-               "CreatePlacedResourceX1": "bx_xbox_device_create_placed_resource_x1"},
-    "Resource": {"GetGPUVirtualAddress": "bx_xbox_resource_get_gpu_virtual_address"},
+               "CreatePlacedResourceX1": "bx_xbox_device_create_placed_resource_x1",
+               "CreateDescriptorHeap": "bx_xbox_device_create_descriptor_heap",
+               "GetDescriptorHandleIncrementSize": "bx_xbox_device_get_descriptor_handle_increment_size",
+               "CreateConstantBufferView": "bx_xbox_device_create_constant_buffer_view",
+               "CopyDescriptors": "bx_xbox_device_copy_descriptors",
+               "CreateCommandSignature": "bx_xbox_device_create_command_signature",
+               "CreatePipelineState": "bx_xbox_device_create_pipeline_state",
+               "DeserializeGraphicsPipelineStateX": "bx_xbox_device_deserialize_graphics_pipeline_state_x",
+               "CreateDerivedGraphicsPipelineStateX": "bx_xbox_device_create_derived_graphics_pipeline_state_x",
+               "CreateDerivedComputePipelineStateX": "bx_xbox_device_create_derived_compute_pipeline_state_x",
+               "DeserializeComputePipelineStateX": "bx_xbox_device_deserialize_compute_pipeline_state_x",
+               "CreateSamplerX": "bx_xbox_device_create_sampler_x",
+               "RegisterPagePoolX": "bx_xbox_device_register_page_pool_x",
+               "UnregisterPagePoolX": "bx_xbox_device_unregister_page_pool_x",
+               "CreateComputePipelineState": "bx_xbox_device_create_compute_pipeline_state",
+               "CreateGraphicsPipelineState": "bx_xbox_device_create_graphics_pipeline_state",
+               "CreateComputePipelineStateX": "bx_xbox_device_create_compute_pipeline_state_x",
+               "CreateGraphicsPipelineStateX": "bx_xbox_device_create_graphics_pipeline_state_x",
+               "CreateCommittedResource": "bx_xbox_device_create_committed_resource",
+               "CreateCommittedResource1": "bx_xbox_device_create_committed_resource1",
+               "CreateCommittedResource2": "bx_xbox_device_create_committed_resource2",
+               "CreateCommittedResource3": "bx_xbox_device_create_committed_resource3",
+               "CreatePlacedRawShaderResourceViewX": "bx_xbox_device_create_placed_raw_srv_x",
+               "CreatePlacedRawUnorderedAccessViewX": "bx_xbox_device_create_placed_raw_uav_x",
+               "CreatePlacedShaderResourceViewX": "bx_xbox_device_create_placed_srv_x",
+               "CreatePlacedUnorderedAccessViewX": "bx_xbox_device_create_placed_uav_x"},
+    "Resource": {"GetGPUVirtualAddress": "bx_xbox_resource_get_gpu_virtual_address",
+                 "Map": "bx_xbox_resource_map", "Unmap": "bx_xbox_resource_unmap"},
+    "Fence": {"GetGpuAddressX": "bx_xbox_fence_get_gpu_address_x", "Signal": "bx_xbox_fence_signal"},
+    "CommandQueue": {"ExecuteCommandLists": "bx_xbox_queue_execute_command_lists",
+                     "Signal": "bx_xbox_queue_signal", "Wait": "bx_xbox_queue_wait",
+                     "PresentX": "bx_xbox_queue_present_x",
+                     "CopyPageMappingsBatchX": "bx_xbox_queue_copy_page_mappings_batch_x",
+                     "CopyPageMappingsX": "bx_xbox_queue_copy_page_mappings_x",
+                     "ClearPageMappingsX": "bx_xbox_queue_clear_page_mappings_x",
+                     "ExecuteCommandLists2X": "bx_xbox_queue_execute_command_lists2_x"},
+    "CommandAllocator": {"SetAllocatorCallbackX": "bx_xbox_allocator_set_callback_x"},
+    "DescriptorHeap": {"GetCPUDescriptorHandleForHeapStart": "bx_xbox_heap_cpu_start",
+                       "GetGPUDescriptorHandleForHeapStart": "bx_xbox_heap_gpu_start"},
     "GraphicsCommandList": {"ResourceBarrier": "bx_xbox_list_resource_barrier",
-                            "CopyTextureRegion": "bx_xbox_list_copy_texture_region"},
+                            "CopyTextureRegion": "bx_xbox_list_copy_texture_region",
+                            "OMSetRenderTargets": "bx_xbox_list_om_set_render_targets",
+                            "IASetVertexBuffers": "bx_xbox_list_ia_set_vertex_buffers",
+                            "IASetIndexBuffer": "bx_xbox_list_ia_set_index_buffer",
+                            "SetPipelineState": "bx_xbox_list_set_pipeline_state",
+                            "Reset": "bx_xbox_list_reset",
+                            "ResetX": "bx_xbox_list_reset_x",
+                            "Wait64BitValueX": "bx_xbox_list_wait64_x",
+                            "Wait32BitValueX": "bx_xbox_list_wait32_x",
+                            "Write32BitValueBottomOfPipeX": "bx_xbox_list_write32_bop_x",
+                            "Write64BitValueBottomOfPipeX": "bx_xbox_list_write64_bop_x",
+                            "Write32BitValueTopOfPipeX": "bx_xbox_list_write32_top_x",
+                            "Write64BitValueTopOfPipeX": "bx_xbox_list_write64_top_x",
+                            "SyncTopOfPipeX": "bx_xbox_list_sync_x",
+                            "SyncBottomOfPipeX": "bx_xbox_list_sync_x",
+                            "DrawInstanced": "bx_xbox_list_draw_instanced",
+                            "DrawIndexedInstanced": "bx_xbox_list_draw_indexed_instanced",
+                            "Dispatch": "bx_xbox_list_dispatch",
+                            "ExecuteIndirect": "bx_xbox_list_execute_indirect"},
 }
 SHARED = {"QueryInterface": "bx_xbox_query_interface", "AddRef": "bx_xbox_add_ref",
           "Release": "bx_xbox_release", "GetDevice": "bx_xbox_get_device"}
@@ -179,7 +234,12 @@ def emit_forward(family, slot, name, pc, struct_return):
     decl, call, pre, post = [], [], [], []
     for i, (t, arr) in enumerate(params):
         decl.append(f"{t} a{i}{arr}")
-        if WRAPPABLE.match(t) and not arr:
+        translate = {"D3D12_CPU_DESCRIPTOR_HANDLE": "bx_xbox_host_cpu_handle",
+                     "D3D12_GPU_DESCRIPTOR_HANDLE": "bx_xbox_host_gpu_handle",
+                     "D3D12_GPU_VIRTUAL_ADDRESS": "bx_xbox_host_gpu_va"}.get(canon(t)) if not arr else None
+        if translate:
+            call.append(f"{translate}(a{i})")
+        elif WRAPPABLE.match(t) and not arr:
             call.append(f"bx_xbox_unwrap_as<{WRAPPABLE.match(t).group(2)}>(a{i})")
         elif WRAPPABLE_ARRAY.match(t) and not arr:
             elem = WRAPPABLE_ARRAY.match(t).group(1)
@@ -201,7 +261,12 @@ def emit_forward(family, slot, name, pc, struct_return):
     elif wrap_out and ret == "HRESULT":
         n = len(params)
         lines += [f"    HRESULT hr = {host}->{name}({', '.join(call)});",
+                  f'    if (FAILED(hr)) bx_xbox_log_host_failure("Xbox{family}", "{name}", hr);',
                   f"    return bx_xbox_wrap_result(hr, a{n - 2}, a{n - 1});"]
+    elif ret == "HRESULT":
+        lines += [f"    HRESULT hr = {host}->{name}({', '.join(call)});",
+                  f'    if (FAILED(hr)) bx_xbox_log_host_failure("Xbox{family}", "{name}", hr);',
+                  "    return hr;"]
     else:
         lines.append(f"    return {host}->{name}({', '.join(call)});")
     return lines + ["}"]

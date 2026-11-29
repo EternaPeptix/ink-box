@@ -1,0 +1,294 @@
+/*
+ * Descriptor heaps at title-visible addresses (ADR 0009).
+ *
+ * On the console a descriptor handle is an address: the runtime allocates a heap's storage as a
+ * GPU allocation through XMemAlloc (object type Resource, allocator D3D), so a title's allocation
+ * hooks can place it in the title's own memory, and handles are base + index * descriptor size,
+ * with the console's sizes (32 bytes CBV/SRV/UAV, 16 sampler, 112 RTV, 128 DSV).
+ *
+ * Here each heap has that title-visible storage (allocated the same way, so the title's hooks
+ * see the same request) and a host D3D12 heap. Title handles are translated to host handles by
+ * index. The storage is not interpreted: descriptors a title writes there inline (titles built
+ * with D3DCOMPILE_NO_DEBUG) are not translated, and ID3D12Device's m_OutOfLineFlags keeps the
+ * other titles' descriptor writes on the out-of-line path, which reaches the host heap.
+ */
+#include "xbox_facade.h"
+
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+
+extern "C" __declspec(dllimport) PVOID WINAPI XMemAlloc(SIZE_T size, ULONGLONG attributes);
+extern "C" __declspec(dllimport) VOID WINAPI XMemFree(PVOID address, ULONGLONG attributes);
+
+namespace {
+
+constexpr ULONGLONG kObjectTypeResource = 4;     // D3D12 XMemAlloc object types: GPU "Resource"
+constexpr ULONGLONG kAllocatorIdD3D = 128ull << 16;   // XALLOC_ATTRIBUTES.AllocatorId, bits 16-23
+
+struct Heap {
+    uintptr_t base;
+    UINT count;
+    UINT xbox_size;
+    ID3D12DescriptorHeap* host;    // not owned: the Xbox object owns the reference
+    SIZE_T host_cpu;
+    UINT64 host_gpu;
+    UINT host_increment;
+    ULONGLONG attributes;
+};
+
+std::mutex g_lock;
+Heap* g_heaps = nullptr;
+size_t g_count = 0;
+size_t g_capacity = 0;
+
+bool add(const Heap& heap) {
+    std::lock_guard<std::mutex> guard(g_lock);
+    if (g_count == g_capacity) {
+        const size_t capacity = g_capacity ? g_capacity * 2 : 32;
+        auto* grown = new (std::nothrow) Heap[capacity];
+        if (!grown) return false;
+        for (size_t i = 0; i < g_count; ++i) grown[i] = g_heaps[i];
+        delete[] g_heaps;
+        g_heaps = grown;
+        g_capacity = capacity;
+    }
+    g_heaps[g_count++] = heap;
+    return true;
+}
+
+const Heap* find_locked(uintptr_t address) {
+    for (size_t i = 0; i < g_count; ++i) {
+        const Heap& h = g_heaps[i];
+        if (address >= h.base && address < h.base + static_cast<uintptr_t>(h.count) * h.xbox_size) return &h;
+    }
+    return nullptr;
+}
+
+void log_untranslated(const char* what, uint64_t value) {
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1) >= 8) return;   // the first few are enough to see the pattern
+    char detail[96];
+    std::snprintf(detail, sizeof(detail), "%s 0x%llx is in no title descriptor heap", what,
+                  static_cast<unsigned long long>(value));
+    bx_log_emit(BX_LOG_WARN, "d3d12_xs", "descriptor_untranslated", detail);
+}
+
+} // namespace
+
+UINT bx_xbox_descriptor_size(D3D12_DESCRIPTOR_HEAP_TYPE type) {
+    switch (type) {
+    case D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV: return 32;
+    case D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER: return 16;
+    case D3D12_DESCRIPTOR_HEAP_TYPE_RTV: return 112;
+    case D3D12_DESCRIPTOR_HEAP_TYPE_DSV: return 128;
+    default: return 32;
+    }
+}
+
+D3D12_CPU_DESCRIPTOR_HANDLE bx_xbox_host_cpu_handle(D3D12_CPU_DESCRIPTOR_HANDLE title) {
+    if (!title.ptr) return title;
+    std::lock_guard<std::mutex> guard(g_lock);
+    if (const Heap* h = find_locked(title.ptr)) {
+        return {h->host_cpu + (title.ptr - h->base) / h->xbox_size * h->host_increment};
+    }
+    log_untranslated("CPU descriptor handle", title.ptr);
+    return title;
+}
+
+D3D12_GPU_DESCRIPTOR_HANDLE bx_xbox_host_gpu_handle(D3D12_GPU_DESCRIPTOR_HANDLE title) {
+    if (!title.ptr) return title;
+    std::lock_guard<std::mutex> guard(g_lock);
+    if (const Heap* h = find_locked(static_cast<uintptr_t>(title.ptr))) {
+        if (h->host_gpu) return {h->host_gpu + (title.ptr - h->base) / h->xbox_size * h->host_increment};
+    }
+    log_untranslated("GPU descriptor handle", title.ptr);
+    return title;
+}
+
+void bx_xbox_descriptor_heap_forget(IUnknown* host) {
+    Heap gone{};
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        for (size_t i = 0; i < g_count; ++i) {
+            if (static_cast<IUnknown*>(g_heaps[i].host) == host) {
+                gone = g_heaps[i];
+                g_heaps[i] = g_heaps[--g_count];
+                break;
+            }
+        }
+    }
+    if (gone.base) XMemFree(reinterpret_cast<void*>(gone.base), gone.attributes);
+}
+
+extern "C" {
+
+HRESULT STDMETHODCALLTYPE bx_xbox_device_create_descriptor_heap(void* self, const D3D12_DESCRIPTOR_HEAP_DESC* desc,
+                                                                REFIID riid, void** ppv) {
+    BX_D3D_TRACE("XboxDevice", "CreateDescriptorHeap");
+    if (!desc || !ppv) return E_INVALIDARG;
+    *ppv = nullptr;
+    auto* device = bx_xbox_host<ID3D12Device>(self);
+    ID3D12DescriptorHeap* host = nullptr;
+    HRESULT hr = device->CreateDescriptorHeap(desc, __uuidof(ID3D12DescriptorHeap), reinterpret_cast<void**>(&host));
+    if (FAILED(hr) || !host) return FAILED(hr) ? hr : E_FAIL;
+
+    const UINT size = bx_xbox_descriptor_size(desc->Type);
+    const ULONGLONG attributes = kObjectTypeResource | kAllocatorIdD3D;
+    void* storage = XMemAlloc(static_cast<SIZE_T>(desc->NumDescriptors) * size, attributes);
+    char detail[200];
+    std::snprintf(detail, sizeof(detail), "type=%d count=%u xbox_size=%u flags=0x%x title_base=%p",
+                  static_cast<int>(desc->Type), desc->NumDescriptors, size, static_cast<unsigned>(desc->Flags), storage);
+    bx_log_emit(storage ? BX_LOG_INFO : BX_LOG_WARN, "d3d12_xs", "descriptor_heap", detail);
+    if (!storage) {
+        host->Release();
+        return E_OUTOFMEMORY;
+    }
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu{};
+    host->GetCPUDescriptorHandleForHeapStart(&cpu);
+    D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
+    if (desc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) host->GetGPUDescriptorHandleForHeapStart(&gpu);
+    const Heap heap{reinterpret_cast<uintptr_t>(storage), desc->NumDescriptors, size, host, cpu.ptr, gpu.ptr,
+                    device->GetDescriptorHandleIncrementSize(desc->Type), attributes};
+    if (!add(heap)) {
+        XMemFree(storage, attributes);
+        host->Release();
+        return E_OUTOFMEMORY;
+    }
+    *ppv = host;
+    return bx_xbox_wrap_result(S_OK, riid, ppv);
+}
+
+UINT STDMETHODCALLTYPE bx_xbox_device_get_descriptor_handle_increment_size(void*, D3D12_DESCRIPTOR_HEAP_TYPE type) {
+    return bx_xbox_descriptor_size(type);
+}
+
+D3D12_CPU_DESCRIPTOR_HANDLE STDMETHODCALLTYPE bx_xbox_heap_cpu_start(void* self) {
+    auto* host = bx_xbox_host<ID3D12DescriptorHeap>(self);
+    std::lock_guard<std::mutex> guard(g_lock);
+    for (size_t i = 0; i < g_count; ++i) {
+        if (g_heaps[i].host == host) return {g_heaps[i].base};
+    }
+    return {0};
+}
+
+D3D12_GPU_DESCRIPTOR_HANDLE STDMETHODCALLTYPE bx_xbox_heap_gpu_start(void* self) {
+    // On the console the GPU handle of a heap is the same address as its CPU handle.
+    return {bx_xbox_heap_cpu_start(self).ptr};
+}
+
+void STDMETHODCALLTYPE bx_xbox_device_create_constant_buffer_view(void* self, const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc,
+                                                                  D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    BX_D3D_TRACE("XboxDevice", "CreateConstantBufferView");
+    D3D12_CONSTANT_BUFFER_VIEW_DESC host_desc{};
+    if (desc) {
+        host_desc = *desc;
+        host_desc.BufferLocation = bx_xbox_host_gpu_va(desc->BufferLocation);
+    }
+    bx_xbox_host<ID3D12Device>(self)->CreateConstantBufferView(desc ? &host_desc : nullptr, bx_xbox_host_cpu_handle(dest));
+}
+
+void STDMETHODCALLTYPE bx_xbox_device_copy_descriptors(void* self, UINT dest_ranges, const D3D12_CPU_DESCRIPTOR_HANDLE* dest_starts,
+                                                       const UINT* dest_sizes, UINT src_ranges,
+                                                       const D3D12_CPU_DESCRIPTOR_HANDLE* src_starts, const UINT* src_sizes,
+                                                       D3D12_DESCRIPTOR_HEAP_TYPE type) {
+    BX_D3D_TRACE("XboxDevice", "CopyDescriptors");
+    auto* dst = new (std::nothrow) D3D12_CPU_DESCRIPTOR_HANDLE[dest_ranges + src_ranges + 1];
+    if (!dst) return;
+    D3D12_CPU_DESCRIPTOR_HANDLE* src = dst + dest_ranges;
+    for (UINT i = 0; i < dest_ranges; ++i) dst[i] = bx_xbox_host_cpu_handle(dest_starts[i]);
+    for (UINT i = 0; i < src_ranges; ++i) src[i] = bx_xbox_host_cpu_handle(src_starts[i]);
+    bx_xbox_host<ID3D12Device>(self)->CopyDescriptors(dest_ranges, dst, dest_sizes, src_ranges, src, src_sizes, type);
+    delete[] dst;
+}
+
+void STDMETHODCALLTYPE bx_xbox_list_om_set_render_targets(void* self, UINT count, const D3D12_CPU_DESCRIPTOR_HANDLE* rtvs,
+                                                          BOOL single_range, const D3D12_CPU_DESCRIPTOR_HANDLE* dsv) {
+    BX_D3D_TRACE("XboxGraphicsCommandList", "OMSetRenderTargets");
+    D3D12_CPU_DESCRIPTOR_HANDLE host_rtvs[8] = {};
+    const UINT n = count > 8 ? 8 : count;
+    for (UINT i = 0; rtvs && i < (single_range ? 1u : n); ++i) host_rtvs[i] = bx_xbox_host_cpu_handle(rtvs[i]);
+    const D3D12_CPU_DESCRIPTOR_HANDLE host_dsv = dsv ? bx_xbox_host_cpu_handle(*dsv) : D3D12_CPU_DESCRIPTOR_HANDLE{};
+    bx_xbox_host<ID3D12GraphicsCommandList>(self)->OMSetRenderTargets(n, rtvs ? host_rtvs : nullptr, single_range,
+                                                                       dsv ? &host_dsv : nullptr);
+}
+
+void STDMETHODCALLTYPE bx_xbox_list_ia_set_vertex_buffers(void* self, UINT start, UINT count,
+                                                          const D3D12_VERTEX_BUFFER_VIEW* views) {
+    BX_D3D_TRACE("XboxGraphicsCommandList", "IASetVertexBuffers");
+    D3D12_VERTEX_BUFFER_VIEW host[32] = {};
+    const UINT n = count > 32 ? 32 : count;
+    for (UINT i = 0; views && i < n; ++i) {
+        host[i] = views[i];
+        host[i].BufferLocation = bx_xbox_host_gpu_va(views[i].BufferLocation);
+    }
+    bx_xbox_host<ID3D12GraphicsCommandList>(self)->IASetVertexBuffers(start, n, views ? host : nullptr);
+}
+
+void STDMETHODCALLTYPE bx_xbox_list_ia_set_index_buffer(void* self, const D3D12_INDEX_BUFFER_VIEW* view) {
+    BX_D3D_TRACE("XboxGraphicsCommandList", "IASetIndexBuffer");
+    D3D12_INDEX_BUFFER_VIEW host{};
+    if (view) {
+        host = *view;
+        host.BufferLocation = bx_xbox_host_gpu_va(view->BufferLocation);
+    }
+    bx_xbox_host<ID3D12GraphicsCommandList>(self)->IASetIndexBuffer(view ? &host : nullptr);
+}
+
+} // extern "C"
+
+namespace {
+
+/* The leading fields of D3D12XBOX_SAMPLER_DESC (authorized GDK header; every field is 4 bytes). */
+struct XboxSamplerPrefix {
+    UINT flags;
+    UINT filter_mag;      // D3D12XBOX_TEXTURE_XY_FILTER: 0 point, 1 bilinear, 2 aniso point, 3 aniso bilinear
+    UINT filter_min;
+    UINT filter_mip;      // D3D12XBOX_TEXTURE_MIP_FILTER: 0 none, 1 point, 2 linear
+    UINT filter_z;
+    UINT filter_mode;     // D3D12XBOX_TEXTURE_FILTER_MODE: 0 lerp, 1 min, 2 max
+    D3D12_TEXTURE_ADDRESS_MODE address_u, address_v, address_w;
+    FLOAT min_lod, max_lod, mip_lod_bias, mip_lod_bias_secondary;
+    UINT max_anisotropy;
+    FLOAT anisotropy_bias;
+    UINT anisotropy_threshold;
+    D3D12_COMPARISON_FUNC comparison;
+    FLOAT border_color[4];
+};
+static_assert(sizeof(XboxSamplerPrefix) == 21 * 4, "D3D12XBOX_SAMPLER_DESC prefix layout");
+
+D3D12_FILTER_TYPE xy_type(UINT filter) { return (filter & 1) ? D3D12_FILTER_TYPE_LINEAR : D3D12_FILTER_TYPE_POINT; }
+
+} // namespace
+
+extern "C" void STDMETHODCALLTYPE bx_xbox_device_create_sampler_x(void* self, const void* xbox_desc,
+                                                                  D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    BX_D3D_TRACE("XboxDevice", "CreateSamplerX");
+    if (!xbox_desc) return;
+    XboxSamplerPrefix x{};
+    std::memcpy(&x, xbox_desc, sizeof(x));
+    // A comparison function other than NEVER selects comparison filtering (inference: the console
+    // description has no separate comparison filter, so the function is the only signal).
+    const bool compare = x.comparison > D3D12_COMPARISON_FUNC_NEVER;
+    const D3D12_FILTER_REDUCTION_TYPE reduction = compare ? D3D12_FILTER_REDUCTION_TYPE_COMPARISON
+                                                  : x.filter_mode == 1 ? D3D12_FILTER_REDUCTION_TYPE_MINIMUM
+                                                  : x.filter_mode == 2 ? D3D12_FILTER_REDUCTION_TYPE_MAXIMUM
+                                                                       : D3D12_FILTER_REDUCTION_TYPE_STANDARD;
+    D3D12_SAMPLER_DESC pc{};
+    const bool aniso = x.filter_mag >= 2 || x.filter_min >= 2;
+    pc.Filter = aniso ? D3D12_ENCODE_ANISOTROPIC_FILTER(reduction)
+                      : D3D12_ENCODE_BASIC_FILTER(xy_type(x.filter_min), xy_type(x.filter_mag),
+                                                  x.filter_mip == 2 ? D3D12_FILTER_TYPE_LINEAR : D3D12_FILTER_TYPE_POINT,
+                                                  reduction);
+    pc.AddressU = x.address_u;
+    pc.AddressV = x.address_v;
+    pc.AddressW = x.address_w;
+    pc.MipLODBias = x.mip_lod_bias;
+    pc.MaxAnisotropy = aniso ? (x.max_anisotropy < 1 ? 1 : x.max_anisotropy > 16 ? 16 : x.max_anisotropy) : 1;
+    pc.ComparisonFunc = compare ? x.comparison : D3D12_COMPARISON_FUNC_NEVER;
+    for (int i = 0; i < 4; ++i) pc.BorderColor[i] = x.border_color[i];
+    pc.MinLOD = x.min_lod;
+    pc.MaxLOD = x.filter_mip == 0 ? x.min_lod : x.max_lod;   // no mip filter: the base level only
+    bx_xbox_host<ID3D12Device>(self)->CreateSampler(&pc, bx_xbox_host_cpu_handle(dest));
+}

@@ -18,6 +18,11 @@
 
 extern "C" __declspec(dllimport) HRESULT WINAPI D3D12XboxCreateDevice(PVOID adapter, const void* params, REFIID riid,
                                                                       void** ppv);
+extern "C" __declspec(dllimport) BOOL WINAPI XMemAllocatePhysicalPages(uint64_t flags, PULONG_PTR count, PULONG_PTR pages);
+extern "C" __declspec(dllimport) BOOL WINAPI XMemFreePhysicalPages(ULONG_PTR count, PULONG_PTR pages);
+extern "C" __declspec(dllimport) PVOID WINAPI XMemMapPhysicalPages(PVOID address, ULONG_PTR count, PULONG_PTR pages);
+extern "C" __declspec(dllimport) PVOID WINAPI XMemVirtualAlloc(PVOID address, SIZE_T size, DWORD type, uint64_t flags,
+                                                               DWORD protect);
 
 namespace {
 
@@ -277,6 +282,13 @@ int main() {
             bool zero = true;
             for (size_t i = 0; i < kPutBufferPointers; ++i) zero = zero && put[i] == 0;
             CHECK(zero, "command-list put-buffer pointers are zero");
+            // The Xbox command list is 1384 bytes and header-inline code writes its fields, up to
+            // the last one (authorized GDK documentation). Every field after the 16-byte base is
+            // title-owned: overwriting all of them (with zeros, which the put-buffer pointers must
+            // hold anyway) must not disturb BetterXen's state, so the list must still record,
+            // close and execute below.
+            constexpr size_t kXboxCommandListBytes = 1384, kXboxBaseBytes = 16;
+            std::memset(static_cast<char*>(list) + kXboxBaseBytes, 0, kXboxCommandListBytes - kXboxBaseBytes);
             CHECK(slot<GetTypeFn>(list, kListGetType)(list) == D3D12_COMMAND_LIST_TYPE_DIRECT, "list GetType at slot 8");
 
             if (!placed_x) {
@@ -306,6 +318,63 @@ int main() {
             if (object) slot<RefFn>(object, kRelease)(object);
         }
         if (title_memory) VirtualFree(title_memory, 0, MEM_RELEASE);
+    }
+
+    // Console GPU page mappings (authorized GDK documentation): CopyPageMappingsX (queue slot 29),
+    // ClearPageMappingsX (30); D3D12XBOX_PAGE_MAPPING_RANGE {RangeType, StartPageIndexInPool,
+    // PageCount}, range types 0 incrementing, 1 constant, 2 null, 3 skip; 64 KiB pages. GPU
+    // addresses are CPU addresses in BetterXen, so the result is visible through the CPU view.
+    {
+        struct Range {
+            UINT type, start, count;
+        };
+        static_assert(sizeof(Range) == 12, "D3D12XBOX_PAGE_MAPPING_RANGE");
+        using CreateQueueXFn = HRESULT(STDMETHODCALLTYPE*)(void*, const void*, REFIID, void**);
+        using CopyMappingsFn = HRESULT(STDMETHODCALLTYPE*)(void*, D3D12_GPU_VIRTUAL_ADDRESS, UINT, const Range*,
+                                                           D3D12_GPU_VIRTUAL_ADDRESS, UINT, UINT);
+        using ClearMappingsFn = HRESULT(STDMETHODCALLTYPE*)(void*, D3D12_GPU_VIRTUAL_ADDRESS, UINT, UINT);
+        constexpr int kDevCreateCommandQueueX = 48, kQueueCopyPageMappingsX = 29, kQueueClearPageMappingsX = 30;
+        constexpr size_t kPage = 64 * 1024;
+        const UINT qdesc[4] = {D3D12_COMMAND_LIST_TYPE_DIRECT, 0, 0, 0};
+        void* queue = nullptr;
+        CHECK(slot<CreateQueueXFn>(dev, kDevCreateCommandQueueX)(dev, qdesc, __uuidof(ID3D12CommandQueue), &queue) == S_OK,
+              "page-mapping queue");
+        ULONG_PTR pool_pages[2] = {};
+        ULONG_PTR two = 2;
+        CHECK(XMemAllocatePhysicalPages(0, &two, pool_pages), "physical pages for the pool");
+        auto* pool = static_cast<unsigned char*>(XMemMapPhysicalPages(nullptr, 2, pool_pages));
+        // The destination is a GPU-only reservation with 64 KB pages (MEM_RESERVE | MEM_64K_PAGES,
+        // CPU protection PAGE_NOACCESS with a GPU protection bit), the kind titles fill with page
+        // mappings. BetterXen keeps it CPU-visible, so the mapping can be checked here.
+        constexpr DWORD kMem64kPages = 0x20400000, kGpuOnly = PAGE_NOACCESS | 0x800;
+        auto* dst = static_cast<unsigned char*>(XMemVirtualAlloc(nullptr, 2 * kPage, MEM_RESERVE | kMem64kPages, 0, kGpuOnly));
+        CHECK(dst != nullptr, "GPU-only 64 KB-page reservation");
+        if (queue && pool && dst) {
+            pool[0] = 0x11;
+            pool[kPage] = 0x22;
+            const auto dva = reinterpret_cast<D3D12_GPU_VIRTUAL_ADDRESS>(dst);
+            const auto pva = reinterpret_cast<D3D12_GPU_VIRTUAL_ADDRESS>(pool);
+            auto copy = slot<CopyMappingsFn>(queue, kQueueCopyPageMappingsX);
+            const Range constant[] = {{1, 1, 2}};   // both destination pages show pool page 1
+            CHECK(copy(queue, dva, 1, constant, pva, 2, 0) == S_OK, "CopyPageMappingsX constant range");
+            CHECK(dst[0] == 0x22 && dst[kPage] == 0x22, "a constant range maps every page onto one pool page");
+            const Range ranges[] = {{0, 0, 1}, {3, 0, 1}};   // page 0 <- pool page 0, page 1 skipped
+            CHECK(copy(queue, dva, 2, ranges, pva, 2, 0) == S_OK, "CopyPageMappingsX incrementing + skip");
+            CHECK(dst[0] == 0x11 && dst[kPage] == 0x22, "incrementing maps pool page 0; skip leaves page 1 as it was");
+            pool[0] = 0x33;
+            CHECK(dst[0] == 0x33, "the destination shows the pool page, not a copy of it");
+            CHECK(copy(queue, dva, 1, constant, pva, 1, 0) == E_INVALIDARG, "a pool page past PoolPageCount is refused");
+            const Range null_page[] = {{2, 0, 1}};
+            CHECK(copy(queue, dva + kPage, 1, null_page, pva, 2, 0) == S_OK, "CopyPageMappingsX null range");
+            MEMORY_BASIC_INFORMATION mbi{};
+            CHECK(VirtualQuery(dst + kPage, &mbi, sizeof(mbi)) && mbi.State != MEM_COMMIT, "a null range unmaps the page");
+            CHECK(slot<ClearMappingsFn>(queue, kQueueClearPageMappingsX)(queue, dva, 1, 0) == S_OK &&
+                      VirtualQuery(dst, &mbi, sizeof(mbi)) && mbi.State != MEM_COMMIT,
+                  "ClearPageMappingsX unmaps the page");
+        }
+        if (queue) slot<RefFn>(queue, kRelease)(queue);
+        if (dst) VirtualFree(dst, 0, MEM_RELEASE);   // xmem has no XMemVirtualFree; titles use VirtualFree
+        XMemFreePhysicalPages(2, pool_pages);
     }
 
     // Frame pacing: an interval, an origin event, and waits that return new frame tokens.

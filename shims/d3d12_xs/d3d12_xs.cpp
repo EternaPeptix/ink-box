@@ -2,6 +2,7 @@
 #include "vmem.h"
 #include "xbox_facade.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -20,6 +21,38 @@ namespace {
 HMODULE get_host_d3d12() {
     static HMODULE mod = LoadLibraryA("d3d12.dll");
     return mod;
+}
+
+// A failed host serialization is the title's error to handle, but it is logged with the host's
+// message and the shape of the description so the rejected feature can be found.
+void log_serialize_failure(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* desc, HRESULT hr, ID3DBlob* errors) {
+    static std::atomic<uint32_t> logged{0};
+    if (logged.fetch_add(1) >= 32) return;
+    char shape[160] = "desc=null";
+    if (desc && desc->Version == D3D_ROOT_SIGNATURE_VERSION_1_1) {
+        const auto& d = desc->Desc_1_1;
+        std::snprintf(shape, sizeof(shape), "version=1.1 params=%u samplers=%u flags=0x%x", d.NumParameters,
+                      d.NumStaticSamplers, static_cast<unsigned>(d.Flags));
+    } else if (desc && desc->Version == D3D_ROOT_SIGNATURE_VERSION_1_0) {
+        const auto& d = desc->Desc_1_0;
+        std::snprintf(shape, sizeof(shape), "version=1.0 params=%u samplers=%u flags=0x%x", d.NumParameters,
+                      d.NumStaticSamplers, static_cast<unsigned>(d.Flags));
+    } else if (desc) {
+        std::snprintf(shape, sizeof(shape), "version=%u", static_cast<unsigned>(desc->Version));
+    }
+    char message[160] = "";
+    if (errors && errors->GetBufferPointer() && errors->GetBufferSize()) {
+        const size_t n = errors->GetBufferSize() < sizeof(message) - 1 ? errors->GetBufferSize() : sizeof(message) - 1;
+        std::memcpy(message, errors->GetBufferPointer(), n);
+        message[n] = '\0';
+        for (char& ch : message) {
+            if (ch == '"' || ch == '\\' || static_cast<unsigned char>(ch) < 0x20) ch = ' ';
+        }
+    }
+    char detail[384];
+    std::snprintf(detail, sizeof(detail), "hr=0x%08lx %s host_error=%s", static_cast<unsigned long>(hr), shape,
+                  message[0] ? message : "(none)");
+    bx_log_emit(BX_LOG_WARN, "d3d12_xs", "root_signature_serialize_failed", detail);
 }
 
 void initialize_trace_flag() {
@@ -164,7 +197,12 @@ HRESULT WINAPI D3D12SerializeVersionedRootSignature(
         auto fn = reinterpret_cast<Fn>(reinterpret_cast<void*>(
             GetProcAddress(d3d12, "D3D12SerializeVersionedRootSignature")));
         if (fn) {
-            return fn(desc, blob, error_blob);
+            ID3DBlob* local_error = nullptr;
+            ID3DBlob** errors = error_blob ? error_blob : &local_error;
+            const HRESULT hr = fn(desc, blob, errors);
+            if (FAILED(hr)) log_serialize_failure(desc, hr, *errors);
+            if (local_error) local_error->Release();
+            return hr;
         }
     }
     BX_STUB_LOG("d3d12_xs.dll", "D3D12SerializeVersionedRootSignature");

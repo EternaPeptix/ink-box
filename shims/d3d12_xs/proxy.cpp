@@ -587,10 +587,13 @@ const StreamSubobject* find_subobject(uint32_t type) {
 }
 
 /* Copies the caller's stream into `copy` so the gate can substitute prepared bytecode without
- * touching memory it does not own, and records where each shader payload sits. An unknown tag,
+ * touching memory it does not own, and records where each shader payload sits (and, when
+ * `root_offset` is given, the root-signature payload, or SIZE_MAX without one). An unknown tag,
  * or a payload that overruns SizeInBytes, is rejected. */
 HRESULT copy_stream(const D3D12_PIPELINE_STATE_STREAM_DESC& desc, std::vector<uint8_t>& copy,
-                    std::vector<size_t>& stage_offsets, std::vector<const char*>& stage_names) {
+                    std::vector<size_t>& stage_offsets, std::vector<const char*>& stage_names,
+                    size_t* root_offset) {
+    if (root_offset) *root_offset = SIZE_MAX;
     if (desc.SizeInBytes == 0 || !desc.pPipelineStateSubobjectStream) return E_INVALIDARG;
     const auto* source = static_cast<const uint8_t*>(desc.pPipelineStateSubobjectStream);
     copy.assign(source, source + desc.SizeInBytes);
@@ -617,6 +620,7 @@ HRESULT copy_stream(const D3D12_PIPELINE_STATE_STREAM_DESC& desc, std::vector<ui
         const size_t payload = offset + entry->payload_offset;
         const size_t record = entry->record_size;
         if (copy.size() - offset < record) return E_INVALIDARG;
+        if (root_offset && entry->type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE) *root_offset = payload;
         if (entry->stage) {
             D3D12_SHADER_BYTECODE code{};
             std::memcpy(&code, &copy[payload], sizeof(code));
@@ -649,7 +653,7 @@ HRESULT STDMETHODCALLTYPE BxDeviceProxy::CreatePipelineState(const D3D12_PIPELIN
     std::vector<uint8_t> stream;
     std::vector<size_t> offsets;
     std::vector<const char*> names;
-    const HRESULT copied = copy_stream(*desc, stream, offsets, names);
+    const HRESULT copied = copy_stream(*desc, stream, offsets, names, nullptr);
     {
         char detail[96];
         std::snprintf(detail, sizeof(detail), "pso=stream bytes=%llu shaders_not_parsed=%d",
