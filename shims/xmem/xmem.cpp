@@ -414,7 +414,8 @@ PVOID WINAPI XMemVirtualAlloc(PVOID address, SIZE_T size, DWORD alloc_type, uint
     // are CPU readable and writable, since BetterXen works the GPU side through CPU addresses.
     const bool large_pages = (alloc_type & mem_64k_pages) == mem_64k_pages || (alloc_type & mem_2mb_pages);
     if (large_pages && (alloc_type & MEM_RESERVE) && !(alloc_type & (MEM_COMMIT | mem_replace_placeholder)) &&
-        (cpu_protect == PAGE_NOACCESS || cpu_protect == PAGE_READWRITE)) {
+        (cpu_protect == PAGE_NOACCESS || cpu_protect == PAGE_READWRITE) &&
+        (protect & ~0xFFu) != 0) {
         const SIZE_T window_page = (alloc_type & mem_64k_pages) == mem_64k_pages ? 64 * 1024 : 2 * 1024 * 1024;
         PVOID window = bx_xmem::reserve_mappable(address, size, window_page, PAGE_READWRITE, false, highest);
         char detail[200];
