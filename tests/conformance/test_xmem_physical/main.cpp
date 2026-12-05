@@ -181,6 +181,15 @@ bool check_physical_pages() {
     CHECK(GetLastError() == ERROR_NOT_SUPPORTED);
     VirtualFree(large, 0, MEM_RELEASE);
 
+    // XMEM_GRAPHICS_32BIT_ADDRESS is bit 0x1. The target title passes it alone
+    // (0x1) and combined with other flags (0x3); both forms must stay below 4 GB.
+    for (uint64_t graphics_flag : {uint64_t{0x1}, uint64_t{0x3}}) {
+        auto* low = static_cast<BYTE*>(XMemVirtualAlloc(nullptr, 4 * kPage,
+                                                        MEM_RESERVE | kMemReservePlaceholder,
+                                                        graphics_flag, PAGE_NOACCESS));
+        CHECK(low && reinterpret_cast<uintptr_t>(low) + 4 * kPage <= 0x100000000ull);
+        CHECK(VirtualFree(low, 0, MEM_RELEASE));
+    }
     // A title can manage the placeholder itself: reserve one below 4 GB, split it with VirtualFree
     // and MEM_PRESERVE_PLACEHOLDER, turn one part into a mappable range with MEM_REPLACE_PLACEHOLDER
     // (with GPU protection bits the host ignores) and map pages into it.
