@@ -459,16 +459,15 @@ pub const VOP3_UINT3: &[(&str, &str)] = &[
         "v_mad_i32_i24",
         "(uint)((((int)({a} << 8u)) >> 8) * (((int)({b} << 8u)) >> 8) + (int){c})",
     ),
-    // Byte permute of {S0, S1} by the four selector bytes of S2 (RDNA 2 ISA VOP3 836).
-    //
-    // OPEN QUESTION, carried from upstream 18d006e9 verbatim: which of S0/S1 owns
-    // selector bytes 0-3. This lowering and the independent implementation in
-    // Victory (their `v_perm_b32`, "src1 the low dword") both put S1 there; an ISA
-    // reading of the same VOP3 opcode puts S0 there (LLVM's `llvm.amdgcn.perm`
-    // documents bytes 0-3 as its *first* argument, which is S0). Nothing in this
-    // tree can settle it: no captured shader exercises v_perm_b32 yet, and no
-    // reference decoder is on this host. Until one does, keep upstream's order
-    // rather than invent a third opinion, and do not add a test that would pin it.
+    // Byte permute of {S0, S1} by the four selector bytes of S2 (RDNA 2 ISA VOP3
+    // 836). Selector bytes 0-3 choose bytes 0-3 of S1 - the *low* dword of the
+    // {S0, S1} pair - and 4-7 choose S0's bytes, so the helper takes S0 as `hi`
+    // and S1 as `lo`. The ISA's byte_permute({S0, S1}, S2) and two independent
+    // implementations agree: Victory's lowering ("src1 the low dword") and the
+    // xcl compatibility layer's GPU-verified test, which says "selectors 0-3
+    // picks an S1 byte and 4-7 an S0 byte"
+    // (https://github.com/xcl-dev/xcl/pull/1226,
+    // https://github.com/ItsNotRexed/Leonida/issues/211).
     ("v_perm_b32", "bx_perm({a}, {b}, {c})"),
     (
         "v_bfe_u32",

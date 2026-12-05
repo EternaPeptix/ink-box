@@ -626,16 +626,8 @@ fn twenty_four_bit_mads_and_byte_permute() {
         "d744000a 04120702 d543000c 021e0702 d542000d 03fd0b02 00000064 f8000801 00000000 bf810000",
     ))
     .unwrap();
+
     for expected in [
-        // v_perm_b32 v10, v2, v3, v4 lowers to the shared helper. Only the *shape* is
-        // pinned here: which of S0/S1 owns selector bytes 0-3 is an open question
-        // (see the v_perm_b32 entry in translate.rs), so asserting a byte-level
-        // expectation would enshrine whichever reading this code happens to hold.
-        "v10 = bx_perm(v2, v3, v4);",
-        "uint bx_perm(uint hi, uint lo, uint s)",
-        // The parts both readings agree on: selector 12 is 0x00 and 13 and above
-        // are 0xff, and each selector byte picks its own result byte.
-        "if (sel >= 13u) return 255u; if (sel == 12u) return 0u;",
         // v_mad_u32_u24 v12, v2, v3, 7: S0[23:0] * S1[23:0] + S2.
         "v12 = (((v2 & 0xffffffu) * (v3 & 0xffffffu)) + 7u);",
         // v_mad_i32_i24 v13, v2, 5, 0x64: the 24-bit sources sign-extended.
@@ -643,4 +635,39 @@ fn twenty_four_bit_mads_and_byte_permute() {
     ] {
         assert!(h.contains(expected), "missing `{expected}` in:\n{h}");
     }
+
+    // v_perm_b32 v10, v2, v3, v4: the helper is called as bx_perm(S0, S1, S2), and
+    // its selector bytes 0..3 take bytes 0..3 of its *second* parameter (`lo`,
+    // S1) while 4..7 take S0's. S1 is the low dword of the {S0, S1} pair: the ISA
+    // describes the source as byte_permute({S0, S1}, S2), and two independent
+    // implementations agree with this lowering: Victory's ("src1 the low dword")
+    // and the xcl compatibility layer's GPU-verified test, which states
+    // "a selector of 0-3 picks an S1 byte and 4-7 an S0 byte"
+    // (https://github.com/xcl-dev/xcl/pull/1226,
+    // https://github.com/ItsNotRexed/Leonida/issues/211). Pin the helper signature
+    // and both source positions: swapping S0 and S1 must fail here.
+    assert!(
+        h.contains("uint bx_perm(uint hi, uint lo, uint s)"),
+        "missing helper declaration in:\n{h}"
+    );
+    assert!(
+        h.contains(
+            "uint bx_perm_byte(uint hi, uint lo, uint sel) { sel &= 255u; if (sel >= 13u) return 255u; \
+             if (sel == 12u) return 0u; uint k = sel >= 8u ? (sel - 8u) * 2u + 1u : sel; \
+             uint b = (k < 4u ? (lo >> (k * 8u)) : (hi >> ((k - 4u) * 8u))) & 255u; \
+             return sel >= 8u ? ((b >> 7) * 255u) : b; }"
+        ),
+        "v_perm_b32 must select byte 0..3 from lo (the second source) and 4..7 from hi:\n{h}"
+    );
+    assert!(
+        h.contains(
+            "uint bx_perm(uint hi, uint lo, uint s) { return bx_perm_byte(hi, lo, s) | \
+             (bx_perm_byte(hi, lo, s >> 8) << 8)"
+        ),
+        "the selector must be split bytewise across the result:\n{h}"
+    );
+    assert!(
+        h.contains("v10 = bx_perm(v2, v3, v4);"),
+        "v_perm_b32 must lower to the helper:\n{h}"
+    );
 }
