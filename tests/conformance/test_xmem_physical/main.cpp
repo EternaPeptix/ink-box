@@ -191,19 +191,26 @@ bool check_physical_pages() {
                                                        kXMemGraphics32BitAddress, PAGE_NOACCESS));
     CHECK(region && reinterpret_cast<uintptr_t>(region) + 4 * kPage <= 0x100000000ull);
     // XMEM_GRAPHICS_32BIT_ADDRESS is bit 0x1, not a mask (0x7). The target title
-    // passes it alone (0x1) and ORed with other flags (0x3); both forms must be
-    // accepted. The bit names a graphics address property, not a host VA limit:
-    // the title reserves a 16 GiB mappable window with it.
+    // passes it alone (0x1) and ORed with other flags (0x3), and reserves a 16 GiB
+    // window with it, so the bit cannot bound the host VA range below 4 GiB.
+    // The GPU-window path requires a PAGE_GRAPHICS_* bit above the CPU
+    // protection: PAGE_READWRITE alone is not a GPU-only window.
     auto* low_bit = static_cast<BYTE*>(XMemVirtualAlloc(nullptr, 4 * kPage,
                                                        MEM_RESERVE | kMem64KPages,
-                                                       0x1, PAGE_READWRITE));
+                                                       0x1, PAGE_READWRITE | kPageGraphicsReadWrite));
     CHECK(low_bit != nullptr);
     CHECK(VirtualFree(low_bit, 0, MEM_RELEASE));
     auto* low_combined = static_cast<BYTE*>(XMemVirtualAlloc(nullptr, 4 * kPage,
                                                              MEM_RESERVE | kMem64KPages | kMem2MBPages,
-                                                             0x3, PAGE_READWRITE));
+                                                             0x3, PAGE_READWRITE | kPageGraphicsReadWrite));
     CHECK(low_combined != nullptr);
     CHECK(VirtualFree(low_combined, 0, MEM_RELEASE));
+    // Without a PAGE_GRAPHICS_* bit and without XMEM_MAPPABLE this is a plain
+    // reservation, not a GPU window: the widened branch must not claim it.
+    auto* plain_window = static_cast<BYTE*>(XMemVirtualAlloc(nullptr, 4 * kPage,
+                                                             0x20401000, 0x1, PAGE_READWRITE));
+    CHECK(plain_window != nullptr);
+    CHECK(VirtualFree(plain_window, 0, MEM_RELEASE));
     CHECK(VirtualFree(region, 2 * kPage, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER));
     auto* part = static_cast<BYTE*>(XMemVirtualAlloc(region, 2 * kPage,
                                                      MEM_RESERVE | kMemReplacePlaceholder | kMem64KPages,
