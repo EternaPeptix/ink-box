@@ -206,11 +206,24 @@ bool check_physical_pages() {
     CHECK(low_combined != nullptr);
     CHECK(VirtualFree(low_combined, 0, MEM_RELEASE));
     // Without a PAGE_GRAPHICS_* bit and without XMEM_MAPPABLE this is a plain
-    // reservation, not a GPU window: the widened branch must not claim it.
+    // allocation, not a GPU window.
     auto* plain_window = static_cast<BYTE*>(XMemVirtualAlloc(nullptr, 4 * kPage,
-                                                             0x20401000, 0x1, PAGE_READWRITE));
+                                                             MEM_RESERVE | kMem64KPages | MEM_PHYSICAL,
+                                                             kXMemCpu, PAGE_READWRITE));
     CHECK(plain_window != nullptr);
     CHECK(VirtualFree(plain_window, 0, MEM_RELEASE));
+    // The title reserves these two 16 GiB windows. Keep both alive at once: the
+    // graphics-address bit must not constrain host VA to the low 4 GiB.
+    auto* wide_mappable = static_cast<BYTE*>(XMemVirtualAlloc(
+        nullptr, 16ull * 1024 * 1024 * 1024, MEM_RESERVE | kMem64KPages,
+        kXMemMappable, PAGE_READWRITE));
+    CHECK(wide_mappable != nullptr);
+    auto* wide_gpu = static_cast<BYTE*>(XMemVirtualAlloc(
+        nullptr, 16ull * 1024 * 1024 * 1024, MEM_RESERVE | kMem64KPages | kMem2MBPages,
+        0x3, PAGE_READWRITE | kPageGraphicsReadWrite));
+    CHECK(wide_gpu != nullptr);
+    CHECK(VirtualFree(wide_mappable, 0, MEM_RELEASE));
+    CHECK(VirtualFree(wide_gpu, 0, MEM_RELEASE));
     CHECK(VirtualFree(region, 2 * kPage, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER));
     auto* part = static_cast<BYTE*>(XMemVirtualAlloc(region, 2 * kPage,
                                                      MEM_RESERVE | kMemReplacePlaceholder | kMem64KPages,
