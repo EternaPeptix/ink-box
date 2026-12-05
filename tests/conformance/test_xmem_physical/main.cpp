@@ -187,16 +187,17 @@ bool check_physical_pages() {
     auto* region = static_cast<BYTE*>(XMemVirtualAlloc(nullptr, 4 * kPage, MEM_RESERVE | kMemReservePlaceholder,
                                                        kXMemGraphics32BitAddress, PAGE_NOACCESS));
     CHECK(region && reinterpret_cast<uintptr_t>(region) + 4 * kPage <= 0x100000000ull);
-    // Bit 0x1 is also usable alone and with other flags (0x3 in the target title).
+    // The target title passes XMEM_GRAPHICS_32BIT_ADDRESS as bit 0x1 alone and
+    // ORed with other flags (0x3). Both forms must stay below 4 GB. This covers
+    // the mask case, which silently placed 16 GB reservations above 4 GB.
     auto* low_bit = static_cast<BYTE*>(XMemVirtualAlloc(nullptr, 4 * kPage,
                                                        MEM_RESERVE | kMemReservePlaceholder,
-                                                       kXMemGraphics32BitAddress & 1, PAGE_NOACCESS));
+                                                       0x1, PAGE_NOACCESS));
     CHECK(low_bit && reinterpret_cast<uintptr_t>(low_bit) + 4 * kPage <= 0x100000000ull);
     CHECK(VirtualFree(low_bit, 0, MEM_RELEASE));
     auto* low_combined = static_cast<BYTE*>(XMemVirtualAlloc(nullptr, 4 * kPage,
                                                              MEM_RESERVE | kMemReservePlaceholder,
-                                                             (kXMemGraphics32BitAddress & 1) | 0x2,
-                                                             PAGE_NOACCESS));
+                                                             0x3, PAGE_NOACCESS));
     CHECK(low_combined && reinterpret_cast<uintptr_t>(low_combined) + 4 * kPage <= 0x100000000ull);
     CHECK(VirtualFree(low_combined, 0, MEM_RELEASE));
     CHECK(VirtualFree(region, 2 * kPage, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER));
