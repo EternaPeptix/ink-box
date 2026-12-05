@@ -170,16 +170,19 @@ bool check_physical_pages() {
     CHECK(stats.allocated_physical_bytes == 0);
     CHECK(VirtualFree(base, 0, MEM_RELEASE));
 
-    // 2 MB-page reservations exist, but mapping into them is not implemented.
+    // A 2 MB-page reservation is a valid mapping target: a mapping walks 64 KiB
+    // slots, so a title's 2 MB reservation may map a physical page at any slot.
     ULONG_PTR one = 1;
     ULONG_PTR page[1]{};
     CHECK(XMemAllocatePhysicalPages(0, &one, page));
-    auto* large = XMemVirtualAlloc(nullptr, 2 * 1024 * 1024, MEM_RESERVE | kMem2MBPages, kXMemMappable,
-                                   PAGE_READWRITE);
+    auto* large = static_cast<BYTE*>(XMemVirtualAlloc(nullptr, 2 * 1024 * 1024, MEM_RESERVE | kMem2MBPages,
+                                                     kXMemMappable, PAGE_READWRITE));
     CHECK(large && reinterpret_cast<uintptr_t>(large) % (2 * 1024 * 1024) == 0);
-    CHECK(!XMemMapPhysicalPages(large, 1, page));
-    CHECK(GetLastError() == ERROR_NOT_SUPPORTED);
-    VirtualFree(large, 0, MEM_RELEASE);
+    CHECK(XMemMapPhysicalPages(large, 1, page) == large);
+    CHECK(state_of(large) == MEM_COMMIT);
+    CHECK(XMemMapPhysicalPages(large, 1, nullptr) == large);
+    CHECK(VirtualFree(large, 0, MEM_RELEASE));
+    // `page` stays allocated: the NULL-address case at the end uses it.
 
     // A title can manage the placeholder itself: reserve one below 4 GB, split it with VirtualFree
     // and MEM_PRESERVE_PLACEHOLDER, turn one part into a mappable range with MEM_REPLACE_PLACEHOLDER
@@ -187,18 +190,19 @@ bool check_physical_pages() {
     auto* region = static_cast<BYTE*>(XMemVirtualAlloc(nullptr, 4 * kPage, MEM_RESERVE | kMemReservePlaceholder,
                                                        kXMemGraphics32BitAddress, PAGE_NOACCESS));
     CHECK(region && reinterpret_cast<uintptr_t>(region) + 4 * kPage <= 0x100000000ull);
-    // The target title passes XMEM_GRAPHICS_32BIT_ADDRESS as bit 0x1 alone and
-    // ORed with other flags (0x3). Both forms must stay below 4 GB. This covers
-    // the mask case, which silently placed 16 GB reservations above 4 GB.
+    // XMEM_GRAPHICS_32BIT_ADDRESS is bit 0x1, not a mask (0x7). The target title
+    // passes it alone (0x1) and ORed with other flags (0x3); both forms must be
+    // accepted. The bit names a graphics address property, not a host VA limit:
+    // the title reserves a 16 GiB mappable window with it.
     auto* low_bit = static_cast<BYTE*>(XMemVirtualAlloc(nullptr, 4 * kPage,
-                                                       MEM_RESERVE | kMemReservePlaceholder,
-                                                       0x1, PAGE_NOACCESS));
-    CHECK(low_bit && reinterpret_cast<uintptr_t>(low_bit) + 4 * kPage <= 0x100000000ull);
+                                                       MEM_RESERVE | kMem64KPages,
+                                                       0x1, PAGE_READWRITE));
+    CHECK(low_bit != nullptr);
     CHECK(VirtualFree(low_bit, 0, MEM_RELEASE));
     auto* low_combined = static_cast<BYTE*>(XMemVirtualAlloc(nullptr, 4 * kPage,
-                                                             MEM_RESERVE | kMemReservePlaceholder,
-                                                             0x3, PAGE_NOACCESS));
-    CHECK(low_combined && reinterpret_cast<uintptr_t>(low_combined) + 4 * kPage <= 0x100000000ull);
+                                                             MEM_RESERVE | kMem64KPages | kMem2MBPages,
+                                                             0x3, PAGE_READWRITE));
+    CHECK(low_combined != nullptr);
     CHECK(VirtualFree(low_combined, 0, MEM_RELEASE));
     CHECK(VirtualFree(region, 2 * kPage, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER));
     auto* part = static_cast<BYTE*>(XMemVirtualAlloc(region, 2 * kPage,

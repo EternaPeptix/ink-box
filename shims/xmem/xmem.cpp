@@ -390,7 +390,12 @@ PVOID WINAPI XMemVirtualAlloc(PVOID address, SIZE_T size, DWORD alloc_type, uint
     // PAGE_GRAPHICS_* bits (0x800 and up) set the GPU view, which the host does not have; the
     // CPU protection is the low byte.
     const DWORD cpu_protect = protect & 0xFF;
-    const uintptr_t highest = (xmem_flags & xmem_graphics_32bit_address) ? 0xFFFFFFFFull : 0;
+    // XMEM_GRAPHICS_32BIT_ADDRESS is bit 0x1, not a mask (0x7): the target title
+    // passes it alone (0x1) and ORed with other flags (0x3), so test the bit. It
+    // names a GPU/graphics address property; it does not bound the host CPU VA
+    // range. The target title reserves a 16 GiB mappable window with it, and no
+    // 16 GiB window fits below 4 GiB once anything else is mapped.
+    const uintptr_t highest = 0;
     if (xmem_flags & xmem_mappable) {
         const SIZE_T mappable_page = (alloc_type & mem_64k_pages) == mem_64k_pages ? 64 * 1024
             : (alloc_type & mem_2mb_pages) ? 2 * 1024 * 1024 : 0;
@@ -409,7 +414,7 @@ PVOID WINAPI XMemVirtualAlloc(PVOID address, SIZE_T size, DWORD alloc_type, uint
     // are CPU readable and writable, since BetterXen works the GPU side through CPU addresses.
     const bool large_pages = (alloc_type & mem_64k_pages) == mem_64k_pages || (alloc_type & mem_2mb_pages);
     if (large_pages && (alloc_type & MEM_RESERVE) && !(alloc_type & (MEM_COMMIT | mem_replace_placeholder)) &&
-        cpu_protect == PAGE_NOACCESS && (protect & ~0xFFu) != 0) {
+        (cpu_protect == PAGE_NOACCESS || cpu_protect == PAGE_READWRITE)) {
         const SIZE_T window_page = (alloc_type & mem_64k_pages) == mem_64k_pages ? 64 * 1024 : 2 * 1024 * 1024;
         PVOID window = bx_xmem::reserve_mappable(address, size, window_page, PAGE_READWRITE, false, highest);
         char detail[200];

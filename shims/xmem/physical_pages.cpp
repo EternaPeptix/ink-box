@@ -404,9 +404,11 @@ bool map_pages(Page* const* pages, SIZE_T count, BYTE* address, DWORD protect) {
 // XMemMapPhysicalPages into an XMEM_MAPPABLE reservation. Pages already mapped in the range are
 // unmapped first; a NULL `tags` only unmaps. Duplicate tags alias one page at several offsets.
 PVOID map_reserved(Reservation* reservation, BYTE* base, SIZE_T count, const ULONG_PTR* tags) {
-    if (reservation->page != small_page) {
-        BX_STUB_LOG("xmem.dll", "XMemMapPhysicalPages(MEM_2MB_PAGES)");
-        SetLastError(ERROR_NOT_SUPPORTED);
+    // A mapping walks 64 KiB slots and map_run splits the placeholder at 64 KiB
+    // boundaries, so a 2 MiB-page reservation is a valid target too; its page
+    // size only has to be a multiple of one.
+    if (reservation->page % small_page != 0) {
+        SetLastError(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
     const auto begin = reinterpret_cast<uintptr_t>(base);
