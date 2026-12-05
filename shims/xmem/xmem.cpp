@@ -407,18 +407,15 @@ PVOID WINAPI XMemVirtualAlloc(PVOID address, SIZE_T size, DWORD alloc_type, uint
     }
     // A GPU-only reservation of 64 KiB or 2 MiB pages (a PAGE_GRAPHICS_* bit set) is a GPU
     // address window the title fills with CopyPageMappingsX / CopyPageMappingsBatchX. It is
-    // reserved as a mappable placeholder so the page-pool pages can be mapped into it; the
-    // views are CPU readable and writable, since BetterXen works the GPU side through CPU
-    // addresses. The placeholder's alignment is the mapping unit, and it is not constrained
-    // by XMEM_GRAPHICS_32BIT_ADDRESS: the bit constrains graphics addresses, not the host VA
-    // of the whole allocation.
+    // reserved as a mappable placeholder so the page-pool pages can be mapped into it. The
+    // CPU protection is the low byte and the PAGE_GRAPHICS_* bits are the GPU view, which
+    // this host does not have; the placeholder alignment is the mapping unit.
     const bool large_pages = (alloc_type & mem_64k_pages) == mem_64k_pages || (alloc_type & mem_2mb_pages);
     if (large_pages && (alloc_type & MEM_RESERVE) &&
         !(alloc_type & (MEM_COMMIT | mem_replace_placeholder)) &&
-        (cpu_protect == PAGE_NOACCESS || cpu_protect == PAGE_READWRITE) &&
         (protect & 0xF800u) != 0) {
         const SIZE_T window_page = (alloc_type & mem_64k_pages) == mem_64k_pages ? 64 * 1024 : 2 * 1024 * 1024;
-        PVOID window = bx_xmem::reserve_mappable(address, size, window_page, PAGE_READWRITE, false, 0);
+        PVOID window = bx_xmem::reserve_mappable(address, size, window_page, cpu_protect, false, 0);
         char detail[200];
         std::snprintf(detail, sizeof(detail), "GPU window %p size=0x%llx page=0x%llx flags=0x%llx protect=0x%lx -> %p",
                       address, static_cast<unsigned long long>(size), static_cast<unsigned long long>(window_page),

@@ -202,7 +202,7 @@ bool check_physical_pages() {
     CHECK(VirtualFree(low_bit, 0, MEM_RELEASE));
     auto* low_combined = static_cast<BYTE*>(XMemVirtualAlloc(nullptr, 4 * kPage,
                                                              MEM_RESERVE | kMem64KPages | kMem2MBPages,
-                                                             0x3, PAGE_READWRITE | kPageGraphicsReadWrite));
+                                                             0x3, PAGE_GRAPHICS_NOACCESS | PAGE_READONLY));
     CHECK(low_combined != nullptr);
     CHECK(VirtualFree(low_combined, 0, MEM_RELEASE));
     // Without a PAGE_GRAPHICS_* bit and without XMEM_MAPPABLE this is a plain
