@@ -671,3 +671,131 @@ fn twenty_four_bit_mads_and_byte_permute() {
         "v_perm_b32 must lower to the helper:\n{h}"
     );
 }
+
+/// The portable subset of upstream `d8830959`'s opcode additions: VOP2 signed min/max, the
+/// VOP3 ternary integer min/max table, the lane bit operations, `s_addk_i32`,
+/// `v_fma_legacy_f32`, `v_cvt_f32_f16`, and `v_cndmask_b32` with float source modifiers.
+/// Encodings from `llvm-mc -arch=amdgcn -mcpu=gfx1030 -show-encoding`; the expected HLSL
+/// follows each instruction's definition in the RDNA 2 ISA and this fork's conventions
+/// (results live in `uint` registers, so a float result goes through `asuint`).
+#[test]
+fn portable_integer_min_max_and_bit_operations() {
+    // v_min_i32_e32 v0, v1, v2
+    // v_max_i32_e64 v0, v1, v2
+    // v_min3_i32 v0, v1, v2, v3 ; v_max3_i32 v0, v1, v2, v3
+    // v_min3_u32 v0, v1, v2, v3 ; v_max3_u32 v0, v1, v2, v3
+    // s_ff1_i32_b32 s0, s1
+    // v_ffbl_b32_e32 v0, v1 ; v_ffbl_b32_e64 v0, v1
+    // v_not_b32_e32 v0, v1 ; v_bfrev_b32_e64 v0, v1
+    // v_fma_legacy_f32 v0, v1, v2, v3
+    // exp mrt0, v0, off, off, off done ; s_endpgm
+    let h = ps_with(&words(
+        "22000501 d5120000 00020501 d5520000 040e0501 d5550000 040e0501 d5530000 040e0501 \
+         d5560000 040e0501 be801301 7e007501 d5ba0000 00000101 7e006f01 d5b80000 00000101 \
+         d5400000 040e0501 f8000801 00000000 bf810000",
+    ))
+    .unwrap();
+    for expected in [
+        // VOP2 signed min/max compare as int, the result written back as uint.
+        "v0 = (uint)min((int)v1, (int)v2);",
+        "v0 = (uint)max((int)v1, (int)v2);",
+        // VOP3 ternary forms, signed and unsigned.
+        "v0 = (uint)min(min((int)v1, (int)v2), (int)v3);",
+        "v0 = (uint)max(max((int)v1, (int)v2), (int)v3);",
+        "v0 = min(min(v1, v2), v3);",
+        "v0 = max(max(v1, v2), v3);",
+        // The lowest set bit, or 0xffffffff when none is set — both scalar and vector.
+        "s0 = firstbitlow(s1);",
+        "v0 = firstbitlow(v1);",
+        // Bitwise not and bit reversal.
+        "v0 = ~v1;",
+        "v0 = reversebits(v1);",
+        // The legacy multiply-add: a zero factor makes the result the addend.
+        "v0 = asuint(((asfloat(v1)) == 0.0f || (asfloat(v2)) == 0.0f) ? (asfloat(v3)) : mad(asfloat(v1), asfloat(v2), asfloat(v3)));",
+    ] {
+        assert!(h.contains(expected), "missing `{expected}` in:\n{h}");
+    }
+    // The scalar `s_ff1` destination is a plain SGPR temporary, not a mask declaration.
+    assert!(h.contains("uint s0 = 0;"), "{h}");
+}
+
+/// `s_addk_i32` sign-extends its SIMM16 (SOPK), so the two forms below add 264 and -16.
+/// `v_cvt_f32_f16` reads the low half of its source (`f16tof32(src & 0xffff)`).
+#[test]
+fn sopk_addk_and_half_conversion() {
+    // s_addk_i32 s2, 0x108 ; s_addk_i32 s2, 0xfff0
+    // v_cvt_f32_f16_e32 v0, v1 ; v_cvt_f32_f16_e64 v0, s2
+    // exp mrt0, v0, off, off, off done ; s_endpgm
+    let h = ps_with(&words(
+        "b7820108 b782fff0 7e001701 d58b0000 00000002 f8000801 00000000 bf810000",
+    ))
+    .unwrap();
+    for expected in [
+        "s2 = s2 + 264u;",
+        "s2 = s2 + 4294967280u;",
+        "v0 = asuint(f16tof32(v1 & 0xffffu));",
+        "v0 = asuint(f16tof32(s2 & 0xffffu));",
+    ] {
+        assert!(h.contains(expected), "missing `{expected}` in:\n{h}");
+    }
+}
+
+/// `v_cndmask_b32` with float source modifiers: `abs` and `neg` make the two sources float
+/// expressions, so the selected value goes back through `asuint`. Without a modifier the
+/// selection is a plain uint move. This fork models no compare, so `vcc` is its declared
+/// initialiser. Encodings from `llvm-mc` (gfx1030).
+#[test]
+fn cndmask_selects_with_float_source_modifiers() {
+    // v_cndmask_b32_e64 v0, -v1, |v2|, vcc_lo
+    let h = ps_with(&words("d5010200 21aa0501 f8000801 00000000 bf810000")).unwrap();
+    assert!(h.contains("bool vcc = false;"), "{h}");
+    assert!(
+        h.contains("v0 = asuint(vcc ? (asfloat((asuint(abs(asfloat(v2)))))) : (asfloat((asuint(-asfloat(v1))))));"),
+        "{h}"
+    );
+    // v_cndmask_b32_e64 v0, v1, v2, vcc_lo: no modifier, so the plain conditional.
+    let h = ps_with(&words("d5010000 01aa0501 f8000801 00000000 bf810000")).unwrap();
+    assert!(h.contains("v0 = vcc ? v2 : v1;"), "{h}");
+    // v_cndmask_b32_e32 v0, v1, v2, vcc_lo: the e32 form reads vcc the same way.
+    let h = ps_with(&words("02000501 f8000801 00000000 bf810000")).unwrap();
+    assert!(h.contains("v0 = vcc ? v2 : v1;"), "{h}");
+    // An integer instruction still refuses an abs modifier: v_min_i32_e64 v0, |v1|, v2.
+    let words = words("d5110100 00020501 f8000801 00000000 bf810000");
+    let insts = decode(&words).unwrap();
+    let err = {
+        let mut t = Translator::new(Stage::Pixel);
+        t.run(&insts).err().map(|e| e.0)
+    }
+    .unwrap();
+    assert!(err.starts_with("modifier in"), "{err}");
+}
+
+/// An indexed table-buffer load with a byte offset: `buffer_load_dword v7, v5, s[16:19], 0
+/// idxen offset:12` reads element `v5` (16 bytes each) plus 12 bytes, i.e. word
+/// `(v5 << 2) + 3` of the constant buffer. From upstream `d8830959`'s
+/// `sopk_compares_half_conversion_and_indexed_offset_loads`; its encodings are llvm-mc's
+/// (gfx1030) — `s_load_dwordx4 s[16:19], s[8:9], 0x20` selects entry 1 of table 0, which is a
+/// `cbuffer` here because a 4-dword descriptor is one — and the expected HLSL follows this
+/// fork's convention for an indexed `cbuffer` read.
+#[test]
+fn an_indexed_buffer_load_with_a_byte_offset_reads_the_word_it_names() {
+    // s_load_dwordx4 s[16:19], s[8:9], 0x20
+    // buffer_load_dword v7, v5, s[16:19], 0 idxen offset:12
+    // v_mov_b32_e32 v0, v7 ; exp mrt0, v0, off, off, off done ; s_endpgm
+    let h = ps_with(&words(
+        "f4080404 fa000020 e030200c 80040705 7e000307 f8000801 00000000 bf810000",
+    ))
+    .unwrap();
+    assert!(
+        h.contains("cbuffer CB1 : register(b1, space100) { uint4 cb1[4096]; };"),
+        "{h}"
+    );
+    assert!(h.contains("t0_0 = cb1_word((v5 << 2) + 3u);"), "{h}");
+    assert!(h.contains("v7 = t0_0;"), "{h}");
+    // With no byte offset the same load keeps the vector-component form.
+    let h = ps_with(&words(
+        "f4080404 fa000020 e0302000 80040705 7e000307 f8000801 00000000 bf810000",
+    ))
+    .unwrap();
+    assert!(h.contains("t0_0 = cb1[v5].x;"), "{h}");
+}

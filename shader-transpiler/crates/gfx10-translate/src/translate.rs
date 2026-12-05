@@ -364,6 +364,9 @@ pub const VOP2_UINT: &[(&str, &str)] = &[
     ("v_mul_u32_u24", "(({a} & 0xffffffu) * ({b} & 0xffffffu))"),
     ("v_min_u32", "min({a}, {b})"),
     ("v_max_u32", "max({a}, {b})"),
+    // Signed forms: the same bits, compared as int and written back as uint.
+    ("v_min_i32", "(uint)min((int){a}, (int){b})"),
+    ("v_max_i32", "(uint)max((int){a}, (int){b})"),
     ("v_mul_lo_u32", "({a} * {b})"),
     (
         "v_mul_hi_u32",
@@ -449,6 +452,12 @@ pub const VOP3_UINT3: &[(&str, &str)] = &[
     ("v_or3_b32", "({a} | {b} | {c})"),
     ("v_xor3_b32", "({a} ^ {b} ^ {c})"),
     ("v_add3_u32", "({a} + {b} + {c})"),
+    // Ternary unsigned/signed minimum and maximum (RDNA 2 ISA VOP3). The signed forms
+    // compare as int and write the result back as uint.
+    ("v_min3_u32", "min(min({a}, {b}), {c})"),
+    ("v_max3_u32", "max(max({a}, {b}), {c})"),
+    ("v_min3_i32", "(uint)min(min((int){a}, (int){b}), (int){c})"),
+    ("v_max3_i32", "(uint)max(max((int){a}, (int){b}), (int){c})"),
     ("v_bfi_b32", "(({a} & {b}) | (~{a} & {c}))"),
     // D = S0[23:0] * S1[23:0] + S2, unsigned and signed (RDNA 2 ISA VOP3 323, 322).
     (
@@ -783,6 +792,9 @@ pub struct Translator {
     pre_lines: Vec<String>,
     /// Whether `scc` was read by a translated compare or branch.
     used_scc: bool,
+    /// Whether a `v_cndmask_b32` read `vcc`. This fork models no compare that writes it, so the
+    /// declaration is its zero initialiser — the same convention as an untouched register.
+    used_vcc: bool,
     /// Whether the byte-permute helper (`bx_perm`) is needed.
     uses_perm: bool,
     /// Whole-wave sections rewritten to helper calls, keyed by their opening instruction.
@@ -826,6 +838,7 @@ impl Translator {
             indent: 1,
             pre_lines: Vec::new(),
             used_scc: false,
+            used_vcc: false,
             uses_perm: false,
             wave_calls: BTreeMap::new(),
             wave_snippets: Vec::new(),
@@ -898,20 +911,54 @@ impl Translator {
         Ok(if float { format!("asfloat({e})") } else { e })
     }
 
-    /// Source `i` (counting from the instruction's first source) with its VOP3 neg bit.
+    /// Source `i` (counting from the instruction's first source) with its VOP3 `abs` and `neg`
+    /// modifiers. The ISA applies `abs` before `neg`.
     fn source(&mut self, inst: &Inst, i: usize, float: bool) -> Result<String, Unsupported> {
         let at = if matches!(inst.format, Format::Vop3 | Format::Vop3p) {
             inst.first_src + i
         } else {
             1 + i
         };
-        let neg = inst.format == Format::Vop3 && inst.mods.neg & (1 << i) != 0;
+        let (abs, neg) = if inst.format == Format::Vop3 && i < 3 {
+            (inst.mods.abs & (1 << i) != 0, inst.mods.neg & (1 << i) != 0)
+        } else {
+            (false, false)
+        };
         let op = inst
             .ops
             .get(at)
             .ok_or_else(|| Unsupported(format!("missing source in '{inst}'")))?
             .clone();
-        self.src(&op, neg, float)
+        let e = self.src(&op, false, false)?;
+        let e = if abs {
+            format!("(asuint(abs(asfloat({e}))))")
+        } else {
+            e
+        };
+        let e = if neg {
+            format!("(asuint(-asfloat({e})))")
+        } else {
+            e
+        };
+        Ok(if float { format!("asfloat({e})") } else { e })
+    }
+
+    /// A per-lane mask operand of `v_cndmask_b32_e64`: `vcc`, `exec`, or the usual source
+    /// forms (a 0/1 inline constant becomes `false`/`true`). This fork models no compare that
+    /// writes `vcc`, so a shader that reads it without one sees its declared initialiser.
+    fn mask_src(&mut self, op: &Operand, inst: &Inst) -> Result<String, Unsupported> {
+        Ok(match *op {
+            Operand::Special("vcc" | "vcc_lo" | "vcc_hi") => {
+                self.used_vcc = true;
+                "vcc".to_string()
+            }
+            Operand::Special("exec" | "exec_lo" | "exec_hi") => "true".to_string(),
+            Operand::Int(0) => "false".to_string(),
+            Operand::Int(-1) => "true".to_string(),
+            _ => self
+                .src(op, false, false)
+                .map_err(|_| Unsupported(format!("mask operand {op} in '{inst}'")))?,
+        })
     }
 
     fn dst(&mut self, op: &Operand) -> Result<String, Unsupported> {
@@ -1204,7 +1251,10 @@ impl Translator {
             }
             if inst.format == Format::Vop3 {
                 let m = &inst.mods;
-                if m.clamp || m.omod != 0 || m.op_sel != 0 || m.abs != 0 {
+                // `abs`/`neg` are float source modifiers; `v_cndmask_b32_e64` reads its sources
+                // as floats when either is present. Integer operations keep refusing `abs`.
+                let float_sources = inst.name.contains("_f32") || inst.name == "v_cndmask_b32_e64";
+                if m.clamp || m.omod != 0 || m.op_sel != 0 || (m.abs != 0 && !float_sources) {
                     return refuse(format!("modifier in '{inst}'"));
                 }
             }
@@ -1318,7 +1368,8 @@ impl Translator {
         }
         if inst.format == Format::Vop3 {
             let m = &inst.mods;
-            if m.clamp || m.omod != 0 || m.op_sel != 0 || m.abs != 0 {
+            let float_sources = inst.name.contains("_f32") || inst.name == "v_cndmask_b32_e64";
+            if m.clamp || m.omod != 0 || m.op_sel != 0 || (m.abs != 0 && !float_sources) {
                 return refuse(format!("modifier in '{inst}'"));
             }
         }
@@ -1561,25 +1612,57 @@ impl Translator {
             self.ntmp += 1;
             return Ok(());
         }
-        if !inst.mods.idxen || inst.mods.offen {
+        if !inst.mods.idxen && !inst.mods.offen {
             return refuse(format!("'{inst}'"));
         }
         let (d, count) = inst.ops[0]
             .vgpr()
             .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
-        if let Some(Prov::ConstantBuffer(table, cb)) = self.sprov.get(&rsrc).cloned()
-            && inst.mods.offset == 0
-        {
-            // An indexed load from a buffer bound through a root table: element i is 16 bytes.
+        if let Some(Prov::ConstantBuffer(table, cb)) = self.sprov.get(&rsrc).cloned() {
+            // A load from a buffer bound through a root table. Element `index` is 16 bytes, so
+            // with no byte offset a 4-dword element is read as the vector's components; with a
+            // byte offset that is a multiple of four, the load is a dword of the buffer at word
+            // `(index << 2) + offset / 4` — a member of the element, or an array that begins
+            // part-way into it. `offen` gives the byte offset in a register instead.
             self.cbs.insert((table, cb));
             let cb = res_suffix(table, cb);
-            let idx = self.src(&inst.ops[1].clone(), false, false)?;
             let t = self.ntmp;
-            for i in 0..usize::from(count) {
-                self.emit(format!(
-                    "t{t}_{i} = cb{cb}[{idx}].{};",
-                    ["x", "y", "z", "w"][i]
-                ));
+            let offset = inst.mods.offset;
+            // The scalar offset operand (an SGPR `soffset`) is not added to any of these.
+            let no_scalar = matches!(
+                inst.ops.get(3),
+                None | Some(Operand::Int(0))
+                    | Some(Operand::Imm(0))
+                    | Some(Operand::Special("null"))
+            );
+            match inst.ops[1] {
+                _ if !no_scalar => return refuse(format!("soffset in '{inst}'")),
+                Operand::Vgpr { .. } if inst.mods.offen => {
+                    let off = self.src(&inst.ops[1].clone(), false, false)?;
+                    for i in 0..usize::from(count) {
+                        self.emit(format!("t{t}_{i} = cb{cb}_word(({off} + {offset}u) >> 2);"));
+                    }
+                }
+                Operand::Vgpr { .. } if offset == 0 => {
+                    let idx = self.src(&inst.ops[1].clone(), false, false)?;
+                    for i in 0..usize::from(count) {
+                        self.emit(format!(
+                            "t{t}_{i} = cb{cb}[{idx}].{};",
+                            ["x", "y", "z", "w"][i]
+                        ));
+                    }
+                }
+                Operand::Vgpr { .. } if offset.is_multiple_of(4) => {
+                    let idx = self.src(&inst.ops[1].clone(), false, false)?;
+                    let first = offset / 4;
+                    for i in 0..u32::from(count) {
+                        self.emit(format!(
+                            "t{t}_{i} = cb{cb}_word(({idx} << 2) + {}u);",
+                            first + i
+                        ));
+                    }
+                }
+                _ => return refuse(format!("'{inst}'")),
             }
             for i in 0..usize::from(count) {
                 let dst = self.dst(&Operand::Vgpr {
@@ -1823,6 +1906,26 @@ impl Translator {
                 let d = self.dst(&ops[0])?;
                 self.emit(format!("{d} = {v}u;"));
             }
+            "s_addk_i32" => {
+                // sN += SIMM16 (sign-extended). SCC (signed overflow) is not modelled, as for
+                // s_add_i32.
+                let Operand::Imm(v) = ops[1] else {
+                    return refuse(format!("'{inst}'"));
+                };
+                let v = i32::from(v as u16 as i16) as u32;
+                let a = self.src(&ops[0], false, false)?;
+                if let Some((n, _)) = ops[0].sgpr() {
+                    self.sprov.insert(n, Prov::Unknown);
+                }
+                let d = self.dst(&ops[0])?;
+                self.emit(format!("{d} = {a} + {v}u;"));
+            }
+            "v_cvt_f32_f16_e32" | "v_cvt_f32_f16_e64" => {
+                // The half is the low 16 bits of the source.
+                let a = self.source(inst, 0, false)?;
+                let d = self.dst(&ops[0])?;
+                self.emit(format!("{d} = asuint(f16tof32({a} & 0xffffu));"));
+            }
             "s_lshl_b32" => {
                 if let Some((n, _)) = ops[0].sgpr() {
                     self.sprov.insert(n, Prov::Unknown);
@@ -1831,6 +1934,29 @@ impl Translator {
                 let b = self.source(inst, 1, false)?;
                 let d = self.dst(&ops[0])?;
                 self.emit(format!("{d} = {a} << ({b} & 31u);"));
+            }
+            "s_ff1_i32_b32" => {
+                let a = self.source(inst, 0, false)?;
+                if let Some((n, _)) = ops[0].sgpr() {
+                    self.sprov.insert(n, Prov::Unknown);
+                }
+                let d = self.dst(&ops[0])?;
+                self.emit(format!("{d} = firstbitlow({a});")); // 0xffffffff when no bit is set
+            }
+            "v_ffbl_b32_e32" | "v_ffbl_b32_e64" => {
+                let a = self.source(inst, 0, false)?;
+                let d = self.dst(&ops[0])?;
+                self.emit(format!("{d} = firstbitlow({a});")); // 0xffffffff when no bit is set
+            }
+            "v_not_b32_e32" | "v_not_b32_e64" => {
+                let a = self.source(inst, 0, false)?;
+                let d = self.dst(&ops[0])?;
+                self.emit(format!("{d} = ~{a};"));
+            }
+            "v_bfrev_b32_e32" | "v_bfrev_b32_e64" => {
+                let a = self.source(inst, 0, false)?;
+                let d = self.dst(&ops[0])?;
+                self.emit(format!("{d} = reversebits({a});"));
             }
             "s_bfe_u32" => {} // masks the high half of a copied table pointer; provenance is unchanged
             // A 1- or 2-dword scalar load is only modelled as a read of root data in memory
@@ -1958,10 +2084,43 @@ impl Translator {
                 let c = self.source(inst, 2, true)?;
                 self.emit(format!("{d} = asuint(mad({a}, {b}, {c}));"));
             }
+            "v_fma_legacy_f32" => {
+                // The legacy multiply-add: a zero factor makes the result the addend.
+                let d = self.dst(&ops[0])?;
+                let a = self.source(inst, 0, true)?;
+                let b = self.source(inst, 1, true)?;
+                let c = self.source(inst, 2, true)?;
+                self.emit(format!(
+                    "{d} = asuint((({a}) == 0.0f || ({b}) == 0.0f) ? ({c}) : mad({a}, {b}, {c}));"
+                ));
+            }
             "v_mov_b32_e32" => {
                 let d = self.dst(&ops[0])?;
                 let a = self.source(inst, 0, false)?;
                 self.emit(format!("{d} = {a};"));
+            }
+            "v_cndmask_b32_e32" | "v_cndmask_b32_e64" => {
+                // D = VCC ? S1 : S0. With a float source modifier the two sources are float
+                // expressions, so the selected value goes back through asuint.
+                let fmod = inst.mods.neg != 0 || inst.mods.abs != 0;
+                let a = self.source(inst, 0, fmod)?;
+                let b = self.source(inst, 1, fmod)?;
+                let m = if inst.format == Format::Vop3 {
+                    let op = ops
+                        .get(inst.first_src + 2)
+                        .ok_or_else(|| Unsupported(format!("missing mask in '{inst}'")))?
+                        .clone();
+                    self.mask_src(&op, inst)?
+                } else {
+                    self.used_vcc = true;
+                    "vcc".to_string()
+                };
+                let d = self.dst(&ops[0])?;
+                if fmod {
+                    self.emit(format!("{d} = asuint({m} ? ({b}) : ({a}));"));
+                } else {
+                    self.emit(format!("{d} = {m} ? {b} : {a};"));
+                }
             }
             "v_add_nc_u32_e32" => {
                 // Without a root layout, a VS is taken to use this only to adjust the vertex index
@@ -2455,6 +2614,9 @@ return sel >= 8u ? ((b >> 7) * 255u) : b; }"
         ));
         if self.used_scc {
             decl.push("uint scc = 0;".to_string());
+        }
+        if self.used_vcc {
+            decl.push("bool vcc = false;".to_string());
         }
         for &(n, count) in &self.tmps {
             decl.extend((0..count).map(|i| format!("uint t{n}_{i} = 0;")));
