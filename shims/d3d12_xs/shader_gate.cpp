@@ -349,16 +349,13 @@ HRESULT BxShaderGate::admit(const char* pso_kind, const char* stage, const D3D12
             return S_OK;
         }
         default:
-<<<<<<< HEAD
             /* A container the classifier could not name, but which carries a
                DXIL chunk, carries a `NOBC` header-only placeholder rather than
                a bitstream. Handing it on lets a bitcode-less DXIL reach a
-               D3DMetal pipeline, so refuse it instead (#702 adoption). */
-=======
-            // A container with a DXIL part that the classifier cannot call executable DXIL:
-            // the measured case is a header-only program (a `NOBC` payload, no bitcode), which
-            // D3DMetal crashes on in CreatePipelineState instead of failing. Refuse it.
->>>>>>> 2cc64bd6 (d3d12_xs: Xbox-layout objects through a target build's frame loop)
+               D3DMetal pipeline, so refuse it instead (#702 adoption). The
+               measured case is a header-only program (a `NOBC` payload, no
+               bitcode), which D3DMetal crashes on in CreatePipelineState
+               instead of failing. */
             if (info.dxil_chunk_size != 0) {
                 log_gate(pso_kind, stage, len, &info, &constraints, "reject_unclassified_dxil", E_NOTIMPL);
                 return E_NOTIMPL;
