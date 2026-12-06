@@ -25,7 +25,11 @@
 using Microsoft::WRL::ComPtr;
 extern "C" {
 __declspec(dllimport) HRESULT WINAPI D3D12ConfigureVirtualMemoryX(void*);
-__declspec(dllimport) HRESULT WINAPI D3D12XboxCreateDevice(void*, REFIID, void**);
+__declspec(dllimport) HRESULT WINAPI D3D12XboxCreateDevice(void* adapter, const void* params, REFIID riid, void** ppv);
+
+/* D3D12XboxCreateDevice requires a D3D12XBOX_CREATE_DEVICE_PARAMETERS block (80 bytes on Xbox
+   Series); a zeroed one asks for defaults. Only its Version field is read by the shim. */
+alignas(8) static const unsigned char kCreateParams[80] = {};
 __declspec(dllimport) BOOL WINAPI XMemAllocatePhysicalPages(uint64_t, PULONG_PTR, PULONG_PTR);
 __declspec(dllimport) BOOL WINAPI XMemFreePhysicalPages(ULONG_PTR, PULONG_PTR);
 __declspec(dllimport) PVOID WINAPI XMemMapPhysicalPages(PVOID, ULONG_PTR, PULONG_PTR);
@@ -168,7 +172,7 @@ void run(bool inject_pixel_mismatch) {
     region.config.base_va = reinterpret_cast<uintptr_t>(region.view);
     checked(D3D12ConfigureVirtualMemoryX(&region.config), "configure xmem region");
     ComPtr<ID3D12Device> device;
-    checked(D3D12XboxCreateDevice(nullptr, IID_PPV_ARGS(&device)), "create Xbox device");
+    checked(D3D12XboxCreateDevice(nullptr, kCreateParams, IID_PPV_ARGS(&device)), "create Xbox device");
     D3D12_HEAP_DESC hd{};
     hd.SizeInBytes = region.config.size_bytes;
     hd.Properties.Type = D3D12_HEAP_TYPE_CUSTOM;
