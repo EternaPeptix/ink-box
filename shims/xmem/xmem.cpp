@@ -384,18 +384,15 @@ PVOID WINAPI XMemVirtualAlloc(PVOID address, SIZE_T size, DWORD alloc_type, uint
     constexpr DWORD mem_reserve_placeholder = 0x00040000;
     constexpr DWORD mem_replace_placeholder = 0x00004000;
     constexpr uint64_t xmem_mappable = 0x20;
-    // XMEM_GRAPHICS_32BIT_ADDRESS is bit 0x1, not a mask (0x7): a title passes the
-    // bit alone (0x1) and combined with other flags (0x3), so test the bit.
+    // XMEM_GRAPHICS_32BIT_ADDRESS is bit 0x1, not a mask (0x7): the target title passes it
+    // alone (0x1) and ORed with other flags (0x3), so test the bit.
     constexpr uint64_t xmem_graphics_32bit_address = 0x1;
     // PAGE_GRAPHICS_* bits (0x800 and up) set the GPU view, which the host does not have; the
     // CPU protection is the low byte.
     const DWORD cpu_protect = protect & 0xFF;
-    // XMEM_GRAPHICS_32BIT_ADDRESS is bit 0x1, not a mask (0x7): the target title
-    // passes it alone (0x1) and ORed with other flags (0x3), so test the bit. It
-    // names a GPU/graphics address property; it does not bound the host CPU VA
-    // range. The target title reserves a 16 GiB mappable window with it, and no
-    // 16 GiB window fits below 4 GiB once anything else is mapped.
-    const uintptr_t highest = 0;
+    // XMEM_GRAPHICS_32BIT_ADDRESS is a graphics-address property. It bounds ordinary
+    // allocations to the low 4 GiB, not a whole mappable window's host VA range.
+    const uintptr_t highest = (xmem_flags & xmem_graphics_32bit_address) ? 0xFFFFFFFFull : 0;
     if (xmem_flags & xmem_mappable) {
         const SIZE_T mappable_page = (alloc_type & mem_64k_pages) == mem_64k_pages ? 64 * 1024
             : (alloc_type & mem_2mb_pages) ? 2 * 1024 * 1024 : 0;
@@ -403,21 +400,27 @@ PVOID WINAPI XMemVirtualAlloc(PVOID address, SIZE_T size, DWORD alloc_type, uint
             SetLastError(ERROR_INVALID_PARAMETER);
             return nullptr;
         }
+        // The mappable window is the host reservation for the whole graphics allocation, so
+        // its CPU VA range is not required to be below 4 GiB (the title reserves 16 GiB).
         PVOID mappable = bx_xmem::reserve_mappable(address, size, mappable_page, cpu_protect,
-                                                   (alloc_type & mem_replace_placeholder) != 0, highest);
+                                                   (alloc_type & mem_replace_placeholder) != 0, 0);
         record_flags(mappable, size, xmem_flags, true);
         return mappable;
     }
-    // A GPU-only reservation of 64 KiB or 2 MiB pages (no CPU access, a PAGE_GRAPHICS_* bit set) is
-    // a GPU address window the title fills with CopyPageMappingsX / CopyPageMappingsBatchX. It is
-    // reserved as a mappable placeholder so the page-pool pages can be mapped into it; the views
-    // are CPU readable and writable, since BetterXen works the GPU side through CPU addresses.
+    // A GPU-only reservation of 64 KiB or 2 MiB pages (a PAGE_GRAPHICS_* bit set) is a GPU
+    // address window the title fills with CopyPageMappingsX / CopyPageMappingsBatchX. It is
+    // reserved as a mappable placeholder so the page-pool pages can be mapped into it. The
+    // placeholder keeps the mapping page as its alignment, and it is not bounded by
+    // XMEM_GRAPHICS_32BIT_ADDRESS: that bit constrains graphics addresses, not the host VA.
     const bool large_pages = (alloc_type & mem_64k_pages) == mem_64k_pages || (alloc_type & mem_2mb_pages);
-    if (large_pages && (alloc_type & MEM_RESERVE) && !(alloc_type & (MEM_COMMIT | mem_replace_placeholder)) &&
-        (cpu_protect == PAGE_NOACCESS || cpu_protect == PAGE_READWRITE) &&
-        (protect & ~0xFFu) != 0) {
+    if (large_pages && (alloc_type & MEM_RESERVE) &&
+        !(alloc_type & (MEM_COMMIT | mem_replace_placeholder)) &&
+        (xmem_flags & xmem_graphics_32bit_address) &&
+        (protect & 0xF800u) != 0) {
         const SIZE_T window_page = (alloc_type & mem_64k_pages) == mem_64k_pages ? 64 * 1024 : 2 * 1024 * 1024;
-        PVOID window = bx_xmem::reserve_mappable(address, size, window_page, PAGE_READWRITE, false, highest);
+        // Page-pool views are CPU addresses in this host implementation, so the placeholder
+        // is CPU-readable regardless of the title's PAGE_GRAPHICS_* view bits.
+        PVOID window = bx_xmem::reserve_mappable(address, size, window_page, PAGE_READWRITE, false, 0);
         char detail[200];
         std::snprintf(detail, sizeof(detail), "GPU window %p size=0x%llx page=0x%llx flags=0x%llx protect=0x%lx -> %p",
                       address, static_cast<unsigned long long>(size), static_cast<unsigned long long>(window_page),
