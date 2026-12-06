@@ -193,8 +193,8 @@ bool check_physical_pages() {
     // XMEM_GRAPHICS_32BIT_ADDRESS is bit 0x1, not a mask (0x7). The target title
     // passes it alone (0x1) and ORed with other flags (0x3), and reserves a 16 GiB
     // window with it, so the bit cannot bound the host VA range below 4 GiB.
-    // The GPU-window path requires a PAGE_GRAPHICS_* bit above the CPU
-    // protection: PAGE_READWRITE alone is not a GPU-only window.
+    // A GPU window requires a PAGE_GRAPHICS_* bit (0xF800) in the protection
+    // argument; PAGE_READWRITE alone is not a GPU-only window.
     auto* low_bit = static_cast<BYTE*>(XMemVirtualAlloc(nullptr, 4 * kPage,
                                                        MEM_RESERVE | kMem64KPages,
                                                        0x1, PAGE_READWRITE | kPageGraphicsReadWrite));
@@ -208,9 +208,27 @@ bool check_physical_pages() {
     // Without a PAGE_GRAPHICS_* bit and without XMEM_MAPPABLE this is a plain
     // reservation, not a GPU window: the widened branch must not claim it.
     auto* plain_window = static_cast<BYTE*>(XMemVirtualAlloc(nullptr, 4 * kPage,
-                                                             0x20401000, 0x1, PAGE_READWRITE));
+                                                             MEM_RESERVE | kMem64KPages,
+                                                             kXMemCpu, PAGE_READWRITE));
     CHECK(plain_window != nullptr);
     CHECK(VirtualFree(plain_window, 0, MEM_RELEASE));
+    // The title reserves these two 16 GiB windows. Keep both alive at once: the
+    // graphics-address bit must not constrain host VA to the low 4 GiB. The GPU
+    // window is mappable: a page pool page can be mapped into it and written.
+    auto* wide_mappable = static_cast<BYTE*>(XMemVirtualAlloc(
+        nullptr, 16ull * 1024 * 1024 * 1024, MEM_RESERVE | kMem64KPages,
+        kXMemMappable, PAGE_READWRITE));
+    CHECK(wide_mappable != nullptr);
+    auto* wide_gpu = static_cast<BYTE*>(XMemVirtualAlloc(
+        nullptr, 16ull * 1024 * 1024 * 1024, MEM_RESERVE | kMem64KPages | kMem2MBPages,
+        0x3, PAGE_READWRITE | kPageGraphicsReadWrite));
+    CHECK(wide_gpu != nullptr);
+    CHECK(XMemMapPhysicalPages(wide_gpu, 1, page) == wide_gpu);
+    wide_gpu[0] = 0x5a;
+    CHECK(wide_gpu[0] == 0x5a);
+    CHECK(XMemMapPhysicalPages(wide_gpu, 1, nullptr) == wide_gpu);
+    CHECK(VirtualFree(wide_mappable, 0, MEM_RELEASE));
+    CHECK(VirtualFree(wide_gpu, 0, MEM_RELEASE));
     CHECK(VirtualFree(region, 2 * kPage, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER));
     auto* part = static_cast<BYTE*>(XMemVirtualAlloc(region, 2 * kPage,
                                                      MEM_RESERVE | kMemReplacePlaceholder | kMem64KPages,
