@@ -212,6 +212,13 @@ bool check_physical_pages() {
                                                              kXMemCpu, PAGE_READWRITE));
     CHECK(plain_window != nullptr);
     CHECK(VirtualFree(plain_window, 0, MEM_RELEASE));
+    // GPU-only protection (PAGE_GRAPHICS_* with no CPU access) is a window even with no
+    // XMemFlags, and it stays CPU-visible through the shim's page-pool mapping.
+    auto* gpu_only = static_cast<BYTE*>(XMemVirtualAlloc(nullptr, 4 * kPage,
+                                                        MEM_RESERVE | kMem64KPages,
+                                                        0, PAGE_NOACCESS | kPageGraphicsReadWrite));
+    CHECK(gpu_only != nullptr);
+    CHECK(VirtualFree(gpu_only, 0, MEM_RELEASE));
     // The title reserves these two 16 GiB windows. Keep both alive at once: the
     // graphics-address bit must not constrain host VA to the low 4 GiB. The GPU
     // window is mappable: a page pool page can be mapped into it and written.

@@ -403,10 +403,14 @@ int main() {
     CHECK(slot<RefFn>(dev, kRelease)(dev) == 0, "device Release at slot 2");
     pc->Release();
 
+    char level[16] = {};
+    const bool info_on = GetEnvironmentVariableA("BX_LOG_LEVEL", level, sizeof(level)) != 0 &&
+                         (std::strcmp(level, "info") == 0 || std::strcmp(level, "trace") == 0);
     const std::string log = read_log();
-    if (!log.empty()) {
+    if (info_on) {
         CHECK(log.find("device=xbox_function_tables") != std::string::npos, "log records the Xbox layout");
-        CHECK(log.find("XboxDevice[45]::CreateComponentPlacedResourceX") != std::string::npos, "the stub slot is logged");
+        CHECK(log.find("XboxDevice[45]::CreateComponentPlacedResourceX") != std::string::npos,
+              "the stub slot is logged");
     }
     if (g_failed) return 1;
     std::printf("PASS: test_d3d12_xbox_layout\n");

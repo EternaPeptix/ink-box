@@ -407,15 +407,15 @@ PVOID WINAPI XMemVirtualAlloc(PVOID address, SIZE_T size, DWORD alloc_type, uint
         record_flags(mappable, size, xmem_flags, true);
         return mappable;
     }
-    // A GPU-only reservation of 64 KiB or 2 MiB pages (a PAGE_GRAPHICS_* bit set) is a GPU
-    // address window the title fills with CopyPageMappingsX / CopyPageMappingsBatchX. It is
-    // reserved as a mappable placeholder so the page-pool pages can be mapped into it. The
-    // placeholder keeps the mapping page as its alignment, and it is not bounded by
+    // A GPU-only reservation of 64 KiB or 2 MiB pages is identified by a PAGE_GRAPHICS_* bit in
+    // the protection argument, independent of XMemFlags: a caller may pass flags 0 with a
+    // GPU-only protection. It is a GPU address window the title fills with CopyPageMappingsX /
+    // CopyPageMappingsBatchX, reserved as a mappable placeholder so page-pool pages can be mapped
+    // into it. The placeholder keeps the mapping page as its alignment, and it is not bounded by
     // XMEM_GRAPHICS_32BIT_ADDRESS: that bit constrains graphics addresses, not the host VA.
     const bool large_pages = (alloc_type & mem_64k_pages) == mem_64k_pages || (alloc_type & mem_2mb_pages);
     if (large_pages && (alloc_type & MEM_RESERVE) &&
         !(alloc_type & (MEM_COMMIT | mem_replace_placeholder)) &&
-        (xmem_flags & xmem_graphics_32bit_address) &&
         (protect & 0xF800u) != 0) {
         const SIZE_T window_page = (alloc_type & mem_64k_pages) == mem_64k_pages ? 64 * 1024 : 2 * 1024 * 1024;
         // Page-pool views are CPU addresses in this host implementation, so the placeholder
